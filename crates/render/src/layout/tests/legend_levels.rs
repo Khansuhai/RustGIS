@@ -258,3 +258,12 @@ fn a_fit_picks_its_size_by_the_larger_rows() {
     assert_eq!(picked(LegendStyles::default()), 9.0);
     assert!(picked(LegendStyles { label: sized(1.5), ..Default::default() }) < 7.0);
 }
+
+/// The help and the user guide say a legend's layer names are drawn at its `textSize` and its
+/// class labels and subtitle at 17/18 of it, so a `labelSizeFactor` of 18/17 brings the labels to
+/// it (#4210). A change of these sizes has to change what they say too.
+#[test]
+fn class_labels_are_drawn_at_17_18_of_the_text_size_as_documented() {
+    assert_eq!(f64::from(LEGEND_NAME_PT), rustgis_map::layout::LEGEND_TEXT_PT);
+    assert_eq!(LEGEND_LABEL_PT * 18.0, LEGEND_NAME_PT * 17.0);
+}
