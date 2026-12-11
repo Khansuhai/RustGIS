@@ -655,10 +655,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     layers change it follows them. A legend that can't fit even at 4 points or in the most columns
     its box takes says so, naming what it tried; one that fits says nothing.
   - **Subtitle** (`"subtitle"`, none by default; up to 200 characters): one line under the title,
-    not bold, at the class labels' size (17/18 of `"textSize"`) and in the legend's ink; without a
-    title it is the first line. The rows start under it, so a box holds one row less, which the fit
-    and its warnings count; a fit shrinks the rows, not the subtitle. A line wider than the box
-    runs past it. `""` takes it away.
+    not bold, at 17/18 of `"textSize"` (8.5 points at the default 9, the class labels' usual size;
+    `"labelSizeFactor"` doesn't change it) and in the legend's ink; without a title it is the first
+    line. The rows start under it, so a box holds one row less, which the fit and its warnings
+    count; a fit shrinks the rows, not the subtitle. A line wider than the box runs past it. `""` takes it away.
   - **Sizes** (`"sizes"`, picked in the Format pane or set with a command): how the legend draws the rows that show a point
     layer's marker sizes, those of Proportional Symbols and those a layer sized by a field lists
     after its classes. `"rows"`, the default, gives each its own row. `"nested"` draws a layer's

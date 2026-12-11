@@ -260,10 +260,28 @@ fn a_fit_picks_its_size_by_the_larger_rows() {
 }
 
 /// The help and the user guide say a legend's layer names are drawn at its `textSize` and its
-/// class labels and subtitle at 17/18 of it, so a `labelSizeFactor` of 18/17 brings the labels to
-/// it (#4210). A change of these sizes has to change what they say too.
+/// class labels at 17/18 of it, so a `labelSizeFactor` of 18/17 brings the labels to it (#4210).
+/// Measured on the rows as they are drawn, at a text size of 24 points: a change of these sizes has
+/// to change what the docs say too.
 #[test]
 fn class_labels_are_drawn_at_17_18_of_the_text_size_as_documented() {
-    assert_eq!(f64::from(LEGEND_NAME_PT), rustgis_map::layout::LEGEND_TEXT_PT);
-    assert_eq!(LEGEND_LABEL_PT * 18.0, LEGEND_NAME_PT * 17.0);
+    // A legend's rows are drawn `textSize` / 9 times their default size.
+    assert_eq!(rustgis_map::layout::LEGEND_TEXT_PT, 9.0);
+    let (size, look) = (24.0 / 9.0, with(LegendStyles::default()));
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3 * b.max(1.0);
+    let classes = classes_map(3);
+    let mut labels = 0;
+    for row in legend_rows(&classes, None, &opts(true)) {
+        if let LegendRow::Class(_, entry) = &row {
+            let want = text::measure_in(&entry.label, 24.0 * 17.0 / 18.0, Default::default());
+            assert!(near(row.text_width(size, look), want), "{}: {} for {want}", entry.label, row.text_width(size, look));
+            labels += 1;
+        }
+    }
+    assert_eq!(labels, 3);
+    // A one-symbol layer's name, drawn regular as a class label is, at the text size itself.
+    let polygons = shape_legend_map(GeometryType::Polygon, |_| {});
+    let rows = legend_rows(&polygons, None, &opts(true));
+    let want = text::measure_in(&polygons.layers[0].name, 24.0, Default::default());
+    assert!(near(rows[0].text_width(size, look), want), "{} for {want}", rows[0].text_width(size, look));
 }
