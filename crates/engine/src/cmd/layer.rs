@@ -4,7 +4,7 @@ use std::path::Path;
 
 use rustgis_data::{Dataset, GeometryType, photo};
 use rustgis_geom::Extent;
-use rustgis_map::symbology::{ClassRef, ClassStyle, LABEL_SIZE, MAX_LABEL, MAX_STROKES};
+use rustgis_map::symbology::{ClassRef, ClassStyle, LABEL_SIZE, MAX_LABEL, MAX_MARKER_SIZE, MAX_STROKES, MIN_MARKER_SIZE};
 use rustgis_map::{
     ClassMethod, Glyph, HiddenFills, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, Marker, NoFill, Picture, Placements, Ramp,
     Renderer, Rgba,
@@ -428,7 +428,9 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?, "on": bool (draw every feature's stacked strokes (a point layer's marks) of one level before the next, so casings join under the cores; a point with no marks draws its marker at level 0; a layer read in place from its file draws its levels a batch of features at a time, and displaced points their marks a point at a time, both said)}"#),
         C::new("layer.marker", "Marker", "Style › Drawing", |s, p| {
             let shape = ps(p, "shape").map(|n| Marker::ALL.into_iter().find(|m| m.label().eq_ignore_ascii_case(n)).ok_or("unknown marker shape")).transpose()?;
-            let size = f(p, "size").map(|v| v.clamp(1.0, 80.0) as f32);
+            let asked = f(p, "size");
+            let fitted = asked.map(|v| v.clamp(f64::from(MIN_MARKER_SIZE), f64::from(MAX_MARKER_SIZE)));
+            let size = fitted.map(|v| v as f32);
             let (ch, font) = (character(p)?, ps(p, "font"));
             // Refused before the image is kept: a call that changes nothing keeps nothing.
             not_empty(p.get("image"))?;
@@ -449,7 +451,7 @@ pub fn commands() -> Vec<C> {
             let mut new = Vec::new();
             let mut image = picture(p, &mut new)?;
             keep_pictures(image.iter_mut(), new)?;
-            with(s, p, |l| {
+            let done = with(s, p, |l| {
                 l.renderer.map_symbols(|sym| {
                     if let Some(m) = shape {
                         sym.marker = m;
@@ -471,10 +473,18 @@ pub fn commands() -> Vec<C> {
                         sym.size = sz;
                     }
                 })
-            })
+            })?;
+            // Said, not only drawn: a script or the assistant asking for more would get less and
+            // not know it (#4207).
+            if let (Some(asked), Some(fit)) = (asked, fitted)
+                && asked != fit
+            {
+                s.notify(format!("Marker size {asked} is outside {MIN_MARKER_SIZE} to {MAX_MARKER_SIZE} points: drawn at {fit}"), false);
+            }
+            Ok(done)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
-        .params(r#"{"layer"?, "shape"?: "circle"|"square"|"triangle"|"diamond"|"star", "char"?: text (a character of a font as the marker, its first; sized by the font's em), "font"?: text (the installed family the character is drawn from; "" or one not installed: the label font), "image"?: text (a PNG, JPEG or SVG image as base64 of at most 2 MiB and 2048 × 2048 pixels (an SVG: as much to draw, with no filters, text, images, animation or links to other files), as the marker: as wide as the size, as tall as its proportions make it; its fill and outline don't show), "size"?: number}"#),
+        .params(r#"{"layer"?, "shape"?: "circle"|"square"|"triangle"|"diamond"|"star", "char"?: text (a character of a font as the marker, its first; sized by the font's em), "font"?: text (the installed family the character is drawn from; "" or one not installed: the label font), "image"?: text (a PNG, JPEG or SVG image as base64 of at most 2 MiB and 2048 × 2048 pixels (an SVG: as much to draw, with no filters, text, images, animation or links to other files), as the marker: as wide as the size, as tall as its proportions make it; its fill and outline don't show), "size"?: points (1 to 80; a size outside is drawn at the nearer end, with a notice)}"#),
         C::new("layer.transparency", "Transparency", "Style › Effects", |s, p| {
             let t = f(p, "value").ok_or("value (0–100) is required")?.clamp(0.0, 100.0) as f32;
             with(s, p, |l| l.transparency = t)
