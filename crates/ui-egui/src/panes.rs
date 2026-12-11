@@ -6752,7 +6752,14 @@ fn symbol_editor(app: &mut RustGisApp, ui: &mut Ui, s: Symbol, hidden: Option<u8
                 let input_label = ui.label(tl!("Size"));
                 let mut sz = s.size;
                 let resp = ui
-                    .add(egui::DragValue::new(&mut sz).update_while_editing(false).range(1.0..=60.0).speed(0.1).suffix(" pt"))
+                    .add(
+                        egui::DragValue::new(&mut sz)
+                            .update_while_editing(false)
+                            // The range `layer.marker` takes (#4207).
+                            .range(rustgis_engine::map::symbology::MIN_MARKER_SIZE..=rustgis_engine::map::symbology::MAX_MARKER_SIZE)
+                            .speed(0.1)
+                            .suffix(" pt"),
+                    )
                     .labelled_by(input_label.id);
                 if crate::widgets::changed(&resp) {
                     crate::widgets::one_step_per_press(app, &resp);

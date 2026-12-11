@@ -151,8 +151,9 @@ draws a circle, so the point still shows. By command:
 layer.marker={"layer":"Peaks","char":"▲","font":"DejaVu Sans","size":12}
 ```
 
-By command, a marker's `size` is 1 to 80 points; a size outside that is drawn at the nearer end,
-and a notice says so.
+By command, a marker symbol's `size` is 1 to 80 points; a size outside that is set to the nearer
+end, and a notice says so. A layer sized by a field or an expression (Size by) still draws each
+point at the size its mapping gives.
 
 A marker can also be an **image**: a PNG, JPEG or SVG file picked with **Image…** at the end of
 **Shape** (choose it again for another image), or given by command as base64 (at most

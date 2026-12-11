@@ -479,12 +479,25 @@ pub fn commands() -> Vec<C> {
             if let (Some(asked), Some(fit)) = (asked, fitted)
                 && asked != fit
             {
-                s.notify(format!("Marker size {asked} is outside {MIN_MARKER_SIZE} to {MAX_MARKER_SIZE} points: drawn at {fit}"), false);
+                // The symbol's size, not a drawn one: a layer sized by a field or an expression
+                // draws each row at its own size.
+                s.notify_text(
+                    crate::notice_text::NoticeText::format(
+                        "Marker size {asked} is outside {min} to {max} points: the symbol's size is set to {fit}",
+                        [
+                            ("asked", asked.to_string().into()),
+                            ("min", MIN_MARKER_SIZE.to_string().into()),
+                            ("max", MAX_MARKER_SIZE.to_string().into()),
+                            ("fit", fit.to_string().into()),
+                        ],
+                    ),
+                    false,
+                );
             }
             Ok(done)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
-        .params(r#"{"layer"?, "shape"?: "circle"|"square"|"triangle"|"diamond"|"star", "char"?: text (a character of a font as the marker, its first; sized by the font's em), "font"?: text (the installed family the character is drawn from; "" or one not installed: the label font), "image"?: text (a PNG, JPEG or SVG image as base64 of at most 2 MiB and 2048 × 2048 pixels (an SVG: as much to draw, with no filters, text, images, animation or links to other files), as the marker: as wide as the size, as tall as its proportions make it; its fill and outline don't show), "size"?: points (1 to 80; a size outside is drawn at the nearer end, with a notice)}"#),
+        .params(r#"{"layer"?, "shape"?: "circle"|"square"|"triangle"|"diamond"|"star", "char"?: text (a character of a font as the marker, its first; sized by the font's em), "font"?: text (the installed family the character is drawn from; "" or one not installed: the label font), "image"?: text (a PNG, JPEG or SVG image as base64 of at most 2 MiB and 2048 × 2048 pixels (an SVG: as much to draw, with no filters, text, images, animation or links to other files), as the marker: as wide as the size, as tall as its proportions make it; its fill and outline don't show), "size"?: points, the symbol's size (1 to 80; a size outside is set to the nearer end, with a notice)}"#),
         C::new("layer.transparency", "Transparency", "Style › Effects", |s, p| {
             let t = f(p, "value").ok_or("value (0–100) is required")?.clamp(0.0, 100.0) as f32;
             with(s, p, |l| l.transparency = t)

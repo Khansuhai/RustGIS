@@ -3282,10 +3282,11 @@ fn line_strokes_take_markers_and_hash_marks_along_the_line() {
     assert_eq!(s.undo_depth(), depth);
 }
 
-/// A marker size outside what RustGIS draws is drawn at the nearer end, and said (#4207); one
-/// inside, fractional included, says nothing.
+/// A marker size outside what RustGIS draws sets the symbol's size to the nearer end, and says so
+/// (#4207); one inside, fractional included, says nothing. The notice names the symbol's size, not
+/// a drawn one: a layer sized by a field or an expression draws its rows at their own sizes.
 #[test]
-fn layer_marker_says_when_a_size_is_drawn_at_its_limit() {
+fn layer_marker_says_when_a_size_is_set_to_its_limit() {
     let mut s = world();
     // The size the renderer keeps (a row's drawn size can follow a field or an expression).
     let size = |s: &Session| s.map().layer_by_name("Cities").unwrap().renderer.base_symbol().size;
@@ -3293,9 +3294,9 @@ fn layer_marker_says_when_a_size_is_drawn_at_its_limit() {
         s.notices_since(mark).iter().filter(|n| n.text.contains("Marker size")).map(|n| n.text.clone()).collect::<Vec<_>>()
     };
     for (asked, drawn, says) in [
-        (120.0, 80.0, Some("Marker size 120 is outside 1 to 80 points: drawn at 80")),
-        (0.25, 1.0, Some("Marker size 0.25 is outside 1 to 80 points: drawn at 1")),
-        (-4.0, 1.0, Some("drawn at 1")),
+        (120.0, 80.0, Some("Marker size 120 is outside 1 to 80 points: the symbol's size is set to 80")),
+        (0.25, 1.0, Some("Marker size 0.25 is outside 1 to 80 points: the symbol's size is set to 1")),
+        (-4.0, 1.0, Some("the symbol's size is set to 1")),
         (12.3, 12.3, None),
         (80.0, 80.0, None),
         (1.0, 1.0, None),
