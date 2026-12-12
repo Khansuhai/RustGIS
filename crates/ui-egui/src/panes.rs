@@ -10074,6 +10074,13 @@ pub(crate) mod tests {
             h.event(egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: tree, target_node: node, data: None }));
             h.run_steps(3);
         };
+        // A step one inside each end moves the size, so the steps below reach the box.
+        for (from, action) in [(MAX_MARKER_SIZE - 1.0, Action::Increment), (MIN_MARKER_SIZE + 1.0, Action::Decrement)] {
+            h.state_mut().run("layer.marker", json!({"layer": id, "size": from})).unwrap();
+            h.run_steps(3);
+            step(&mut h, action);
+            assert_ne!(size(&h), from, "{action:?} from {from}");
+        }
         for (from, action) in [(MAX_MARKER_SIZE, Action::Increment), (MIN_MARKER_SIZE, Action::Decrement)] {
             h.state_mut().run("layer.marker", json!({"layer": id, "size": from})).unwrap();
             h.run_steps(3);
