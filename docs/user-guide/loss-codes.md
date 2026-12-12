@@ -451,7 +451,7 @@ A map frame's graticule was drawn at a wider step than asked, because its step w
 
 ### `changed.grid-type-step` { #changed.grid-type-step }
 
-A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and metres don't carry over: the grid picks its own step.
+A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and map units don't carry over: the grid picks its own step.
 
 **Where you see it:** changing a map frame's grid **Type** in the Format pane, or its `type` with `layout.update` or `layout.addElement`, when the grid had an **Interval** (`step`) or an **Interval across** (`stepY`) of its own.
 

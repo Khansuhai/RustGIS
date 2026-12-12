@@ -350,7 +350,7 @@ loss_codes! {
     ChangedGridTypeStep => (
         "changed.grid-type-step",
         Changed,
-        "A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and metres don't carry over: the grid picks its own step.",
+        "A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and map units don't carry over: the grid picks its own step.",
         "Give the grid a step for its new type (`step`, and `stepY` for a step across of its own), with the type or after it.",
     ),
     ChangedOverlayGrid => (

@@ -25,13 +25,14 @@ fn a_grid_type_change_says_the_steps_it_cleared_once() {
         (json!({"step": 10}), json!({"type": "measured"}), Some(vec!["step of 10°"])),
         // A step given with the type takes the old one's place: only the one across is lost.
         (json!({"step": 10, "stepY": 5}), json!({"type": "measured", "step": 1000}), Some(vec!["step across of 5°"])),
-        // A measured grid's steps are in its system's units.
-        (json!({"type": "measured", "step": 1000}), json!({"type": "graticule"}), Some(vec!["step of 1000 "])),
+        // A measured grid's steps are in its system's units, which can be feet as well as metres.
+        (json!({"type": "measured", "step": 1000}), json!({"type": "graticule"}), Some(vec!["step of 1000 map units"])),
         // A null step is no step given, so the old one is cleared all the same.
         (json!({"step": 10}), json!({"type": "measured", "step": null}), Some(vec!["step of 10°"])),
         // A null step across asks for the step's, and 0 for a step picked: asked for, not lost.
         (json!({"step": 10, "stepY": 5}), json!({"type": "measured", "stepY": null}), Some(vec!["step of 10°"])),
         (json!({"step": 10}), json!({"type": "measured", "step": 0}), None),
+        (json!({"step": 10, "stepY": 5}), json!({"type": "measured", "stepY": 0}), Some(vec!["step of 10°"])),
         // Nothing of its own to clear, both given again, or the same type: nothing said.
         (json!({}), json!({"type": "measured"}), None),
         (json!({"step": 10, "stepY": 5}), json!({"type": "measured", "step": 1000, "stepY": 500}), None),
@@ -48,7 +49,11 @@ fn a_grid_type_change_says_the_steps_it_cleared_once() {
                 for part in parts {
                     assert!(said[0].contains(part), "{grid} then {change}: {:?} should say {part:?}", said[0]);
                 }
-                assert!(!(parts.len() == 1 && said[0].contains(" and its step across")), "{said:?}");
+                // One step cleared: the notice names only that one.
+                if parts.len() == 1 {
+                    let other = if parts[0].starts_with("step across") { "its step of" } else { "step across" };
+                    assert!(!said[0].contains(other), "{grid} then {change}: {:?} should name only {:?}", said[0], parts[0]);
+                }
             }
             None => assert!(said.is_empty(), "{grid} then {change}: {said:?}"),
         }

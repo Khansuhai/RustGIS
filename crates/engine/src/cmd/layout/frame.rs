@@ -70,10 +70,11 @@ pub(in crate::cmd::layout) fn cleared_steps(p: &Value, base: &Grid, new: &Grid) 
     if base.kind == new.kind {
         return None;
     }
-    // In the old type's units: degrees for a graticule, its system's for a measured grid.
+    // In the old type's units: degrees for a graticule, its system's (map units: metres, feet...)
+    // for a measured grid.
     let shown = |v: f64| match base.kind {
         GridKind::Graticule => format!("{v}\u{b0}"),
-        GridKind::Measured => v.to_string(),
+        GridKind::Measured => format!("{v} map units"),
     };
     let step = (base.step > 0.0 && p.get("step").is_none_or(Value::is_null)).then(|| shown(base.step));
     let across = base.step_y.filter(|_| p.get("stepY").is_none()).map(shown);
@@ -83,15 +84,15 @@ pub(in crate::cmd::layout) fn cleared_steps(p: &Value, base: &Grid, new: &Grid) 
     });
     Some(match (step, across) {
         (Some(step), Some(across)) => NoticeText::format(
-            "The grid is now {kind}, so its step of {step} and its step across of {across} are cleared, as degrees and metres don't carry over: it picks its own step",
+            "The grid is now {kind}, so its step of {step} and its step across of {across} are cleared, as degrees and map units don't carry over: it picks its own step",
             [("kind", kind), ("step", step.into()), ("across", across.into())],
         ),
         (Some(step), None) => NoticeText::format(
-            "The grid is now {kind}, so its step of {step} is cleared, as degrees and metres don't carry over: it picks its own step",
+            "The grid is now {kind}, so its step of {step} is cleared, as degrees and map units don't carry over: it picks its own step",
             [("kind", kind), ("step", step.into())],
         ),
         (None, Some(across)) => NoticeText::format(
-            "The grid is now {kind}, so its step across of {across} is cleared, as degrees and metres don't carry over: the lines across take its step",
+            "The grid is now {kind}, so its step across of {across} is cleared, as degrees and map units don't carry over: the lines across take its step",
             [("kind", kind), ("across", across.into())],
         ),
         (None, None) => return None,
