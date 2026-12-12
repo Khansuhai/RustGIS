@@ -6206,6 +6206,31 @@ fn converting_locked_labels_locks_the_annotations_labels_too() {
     assert_eq!(held(&s, cities), Some(0), "the cities' own labels are off");
 }
 
+/// Converted while labels are locked and paused (#4265): a paused frame places no label, so it
+/// takes no lock; the first frame drawn after unpausing locks them, the annotation's and the other
+/// layers' alike.
+#[test]
+fn converting_locked_labels_while_paused_locks_them_once_unpaused() {
+    use rustgis_engine::render::View;
+    let mut s = world();
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    let countries = s.map().layer_by_name("Countries").unwrap().id;
+    for layer in [cities, countries] {
+        s.run("labels.enable", &json!({"layer": layer, "on": true})).unwrap();
+    }
+    s.run("labels.lock", &json!({"on": true})).unwrap();
+    let v = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    s.map_mut().label_display.paused = true;
+    let annotation = s.run("labels.convert", &json!({"layer": cities})).unwrap()["layer"].as_u64().unwrap() as u32;
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    assert!(s.map().label_lock.is_none(), "no lock taken while paused: {:?}", s.map().label_lock.as_ref().map(Vec::len));
+    s.map_mut().label_display.paused = false;
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    let held = |layer: u32| s.map().label_lock.as_ref().map_or(0, |lock| lock.iter().filter(|(k, _)| k.0 == layer).count());
+    assert!(held(annotation) > 0 && held(countries) > 0, "annotation {}, countries {}", held(annotation), held(countries));
+}
+
 /// A polygon label class tries its pole of inaccessibility when told to (#3268): at any position
 /// but curved, and without a guide. A refusal changes nothing, it undoes, the project keeps it, and
 /// turning it on or off locks the labels again.

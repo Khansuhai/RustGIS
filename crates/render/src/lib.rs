@@ -9938,8 +9938,9 @@ fn render_frame_attempt(
     let keep_label_layers = full_res_rasters || pm.is_recording();
     let mut label_layers = LabelLayers::of(&placed, keep_label_layers);
     // (The lock is never taken from a tilted view: its labels' places out of sight are dropped,
-    // so the numbers of the places they take aren't those of their class's.)
-    if display.locked && map.label_lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
+    // so the numbers of the places they take aren't those of their class's. Nor while paused: no
+    // label is placed, so it would lock none, and the first frame unpaused takes it, #4265.)
+    if display.locked && !display.paused && map.label_lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
         map.label_lock_line_anchors = placed.line_anchors.into_iter().collect();
         map.label_lock = Some(placed.keys);
     }
