@@ -2447,7 +2447,7 @@ fn layer_marker_says_when_a_size_is_set_to_its_limit() {
     // A call without a size, or one refused, says nothing about it.
     let mark = s.notice_mark();
     s.run("layer.marker", &json!({"layer": "Cities", "shape": "star"})).unwrap();
-    assert!(s.run("layer.marker", &json!({"layer": "Cities", "shape": "star", "char": "a", "size": 500})).is_err());
+    assert!(s.run("layer.marker", &json!({"layer": "Cities", "shape": "no such shape", "size": 500})).is_err());
     assert!(said(&s, mark).is_empty(), "{:?}", said(&s, mark));
 }
 
