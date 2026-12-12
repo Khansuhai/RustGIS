@@ -63,7 +63,8 @@ pub(in crate::cmd::layout) const ONLY_GRID_LABEL_SIZE: &str = "only grids take l
 
 /// What a change of grid type in `p` cleared of `base`'s steps (#4067), for a notice with its loss
 /// code: none when the type stays or the grid had no step of its own. A step the call gives itself
-/// takes the old one's place, so it isn't lost.
+/// takes the old one's place, so it isn't lost; a null step is no step given ([`grid_params`]
+/// reads it so), while a null step across asks for the step's.
 pub(in crate::cmd::layout) fn cleared_steps(p: &Value, base: &Grid, new: &Grid) -> Option<crate::notice_text::NoticeText> {
     use crate::notice_text::NoticeText;
     if base.kind == new.kind {
@@ -74,7 +75,7 @@ pub(in crate::cmd::layout) fn cleared_steps(p: &Value, base: &Grid, new: &Grid) 
         GridKind::Graticule => format!("{v}\u{b0}"),
         GridKind::Measured => v.to_string(),
     };
-    let step = (base.step > 0.0 && p.get("step").is_none()).then(|| shown(base.step));
+    let step = (base.step > 0.0 && p.get("step").is_none_or(Value::is_null)).then(|| shown(base.step));
     let across = base.step_y.filter(|_| p.get("stepY").is_none()).map(shown);
     let kind = NoticeText::term(match new.kind {
         GridKind::Graticule => "a graticule",

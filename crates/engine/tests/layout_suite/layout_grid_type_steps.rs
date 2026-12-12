@@ -27,6 +27,11 @@ fn a_grid_type_change_says_the_steps_it_cleared_once() {
         (json!({"step": 10, "stepY": 5}), json!({"type": "measured", "step": 1000}), Some(vec!["step across of 5°"])),
         // A measured grid's steps are in its system's units.
         (json!({"type": "measured", "step": 1000}), json!({"type": "graticule"}), Some(vec!["step of 1000 "])),
+        // A null step is no step given, so the old one is cleared all the same.
+        (json!({"step": 10}), json!({"type": "measured", "step": null}), Some(vec!["step of 10°"])),
+        // A null step across asks for the step's, and 0 for a step picked: asked for, not lost.
+        (json!({"step": 10, "stepY": 5}), json!({"type": "measured", "stepY": null}), Some(vec!["step of 10°"])),
+        (json!({"step": 10}), json!({"type": "measured", "step": 0}), None),
         // Nothing of its own to clear, both given again, or the same type: nothing said.
         (json!({}), json!({"type": "measured"}), None),
         (json!({"step": 10, "stepY": 5}), json!({"type": "measured", "step": 1000, "stepY": 500}), None),
