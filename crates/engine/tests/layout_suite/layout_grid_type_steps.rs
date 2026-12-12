@@ -70,3 +70,17 @@ fn adding_a_grid_of_another_type_over_one_says_the_step_it_cleared() {
     let said = cleared(&s, mark);
     assert!(said.len() == 1 && said[0].contains("step of 10°"), "{said:?}");
 }
+
+/// A frame's second grid changing type says the step it cleared, and adding one says nothing.
+#[test]
+fn a_second_grids_type_change_says_the_step_it_cleared() {
+    let mut s = world();
+    let frame = frame_with_grid(&mut s, json!({"step": 10}));
+    let mark = s.notice_mark();
+    s.run("layout.addElement", &json!({"kind": "grid", "frame": frame, "index": 1, "step": 5})).unwrap();
+    assert!(cleared(&s, mark).is_empty(), "{:?}", cleared(&s, mark));
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": frame, "grid": {"index": 1, "type": "measured"}})).unwrap();
+    let said = cleared(&s, mark);
+    assert!(said.len() == 1 && said[0].contains("step of 5°"), "{said:?}");
+}
