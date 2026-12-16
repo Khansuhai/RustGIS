@@ -329,7 +329,8 @@ fn push_lonlat_edge(
             return;
         }
         budget.complete = false;
-        if budget.left == 0 {
+        // Below the halving cap, only the spent budget stops the split.
+        if depth < MAX_BOW_SPLITS {
             budget.exhausted = true;
         }
     }
@@ -2555,6 +2556,21 @@ mod tests {
         let res = gaps(&ds, &[0]);
         assert!(!res.complete, "the edge's halving cap leaves the check incomplete");
         assert!(!res.split_limited, "the halving cap isn't the layer's split limit");
+    }
+
+    /// #4701: an edge at its halving cap, met just as the layer's split budget reaches exactly 0,
+    /// stops for its own cap: it isn't put down to the layer's split limit.
+    #[test]
+    fn an_edge_at_its_halving_cap_with_the_budget_just_spent_isnt_the_layers_split_limit() {
+        let c = Coord::new;
+        let (a, b) = (c(0.0, -60.0), c(100.0, 86.0));
+        let (pa, pb) = (to_plane_gc(a), to_plane_gc(b));
+        assert!(edge_split(a, b, pa, pb).is_some(), "the edge still needs splitting");
+        let mut budget = SplitBudget { left: 0, complete: true, exhausted: false };
+        let mut out = Vec::new();
+        push_lonlat_edge(&mut out, a, b, pa, pb, MAX_BOW_SPLITS, &mut budget);
+        assert!(!budget.complete, "the halving cap leaves the edge incomplete");
+        assert!(!budget.exhausted, "the edge stopped at its own cap, not the layer's split limit");
     }
 
     #[test]

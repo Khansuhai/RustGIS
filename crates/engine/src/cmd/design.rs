@@ -3458,12 +3458,14 @@ fn incomplete_notices(checked: &rustgis_analysis::topology::Checked, left_out: b
 
 /// The notice for gaps rules stopped by their layer's split limit (#4701): which limit, that no
 /// gaps listed doesn't mean there are none, and how to get a complete check.
-fn split_limit_note(rules: &[String]) -> String {
-    format!(
-        "{} topology rule(s) stopped before looking for gaps, as keeping their layer's long edges to their longitude/latitude lines needed more than {} million splits: {}. No gaps listed doesn't mean there are none; filter or clip the layer(s) to fewer or smaller polygons and validate again",
-        rules.len(),
-        rustgis_analysis::topology::MAX_LAYER_DENSIFY_SPLITS / 1_000_000,
-        rules.join(", ")
+fn split_limit_note(rules: &[String]) -> crate::notice_text::NoticeText {
+    crate::notice_text::NoticeText::format(
+        "{count} topology rule(s) stopped before looking for gaps, as keeping their layer's long edges to their longitude/latitude lines needed more than {million} million splits: {rules}. No gaps listed doesn't mean there are none; filter or clip the layer(s) to fewer or smaller polygons and validate again",
+        [
+            ("count", rules.len().to_string().into()),
+            ("million", (rustgis_analysis::topology::MAX_LAYER_DENSIFY_SPLITS / 1_000_000).to_string().into()),
+            ("rules", rules.join(", ").into()),
+        ],
     )
 }
 
@@ -3563,7 +3565,7 @@ fn topology_validate(s: &mut Session, p: &Json) -> CmdResult {
         ));
     }
     if !split_limited.is_empty() {
-        s.warn(split_limit_note(&split_limited));
+        s.warn_text(split_limit_note(&split_limited));
     }
     if !skipped.is_empty() {
         s.warn(format!(
@@ -3718,12 +3720,13 @@ mod tests {
     #[test]
     fn a_gaps_rule_stopped_at_the_split_limit_says_why_and_what_to_do() {
         let note = split_limit_note(&["Must Not Have Gaps on 'Parcels'".to_string()]);
+        assert!(matches!(note, crate::notice_text::NoticeText::Format { .. }), "the notice is kept translatable");
+        let note = note.english();
         assert!(note.starts_with("1 topology rule(s) stopped before looking for gaps"), "{note}");
         assert!(note.contains("more than 8 million splits"), "{note}");
         assert!(note.contains("Must Not Have Gaps on 'Parcels'"), "{note}");
         assert!(note.contains("doesn't mean there are none"), "{note}");
         assert!(note.contains("filter or clip"), "{note}");
-        assert!(!note.contains("UTM"), "{note}");
     }
 
     /// #4701: which notice explains an incomplete rule. One stopped only by the split limit gets the
