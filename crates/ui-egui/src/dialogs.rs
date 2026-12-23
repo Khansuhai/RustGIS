@@ -64,7 +64,8 @@ pub struct Dialogs {
     /// Map-local layer IDs require the dialog to retain its original project and map as well.
     pub projection_map: Option<MapOwner>,
     /// The layer Add Field, Calculate Field and Select By Attributes act on (its id and live
-    /// instance), captured when they open: changing what Layers selects must not retarget them.
+    /// instance), captured when they open, and in Select By Attributes also when another is picked
+    /// ([`Self::keep_chosen_layer`]): changing what Layers selects must not retarget them.
     pub field_layer: Option<(u32, u64)>,
     /// The name of `field_layer` in Select By Attributes' box: another name there is another layer
     /// chosen ([`Self::keep_chosen_layer`]).
@@ -3713,6 +3714,8 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
             .labelled_by(input_label.id);
         ui.end_row();
     });
+    // A layer just picked is held at once.
+    app.dialogs.keep_chosen_layer(&app.session);
     let input_label = ui.label(egui::RichText::new(tl!("Where")).font(semibold(12.5)));
     // Suggestions as it's typed: the fields, functions, variables and keywords (#1240).
     let ds = app.dialogs.chosen_layer(&app.session).map(|l| &l.dataset);
@@ -4603,6 +4606,30 @@ mod tests {
             assert!(error.contains(why), "{command}: {error:?}");
             assert!(h.state().session.map().layer(other).unwrap().selection.is_empty(), "{command}");
         }
+    }
+
+    /// A layer picked in Select By Attributes' list is held in the frame it is picked in: a rename
+    /// before the next one can't put another in its place.
+    #[test]
+    fn select_by_attributes_holds_a_picked_layer_at_once() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        let [lakes, places] = [("Lakes", "depth"), ("Places", "pop")].map(|(name, field)| add(&mut app, name, field));
+        app.run("ui.dialog", json!({"name": "selectByAttributes", "layer": places})).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ComboBox, "Input Rows").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Lakes").click();
+        for _ in 0..5 {
+            h.step();
+            if h.state().dialogs.layer == "Lakes" {
+                break;
+            }
+        }
+        assert_eq!(h.state().dialogs.layer, "Lakes");
+        assert_eq!(h.state().dialogs.field_layer.map(|(id, _)| id), Some(lakes));
     }
 
     /// Renamed while Select By Attributes is open on it, a layer is still the one it selects in.
