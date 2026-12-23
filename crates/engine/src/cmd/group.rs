@@ -403,13 +403,18 @@ fn destination_group(map: &Map, p: &Value) -> Result<Option<u32>, String> {
         Some(_) => group_id(map, p).map(Some),
     }
 }
-/// Finds the existing group immediately above an outline item at its current level.
-fn indent_destination(map: &Map, item: Outline) -> Result<u32, String> {
+/// Finds the existing group immediately above an outline item at its current level, with room for
+/// the item: where Indent puts it. The Layers pane's menus offer Indent where this finds one.
+pub fn indent_destination(map: &Map, item: Outline) -> Result<u32, String> {
     let parent = match item {
         Outline::Layer(id) => map.group_of(id).map(|g| g.id),
         Outline::Group(id) => map.group(id).and_then(|g| g.parent),
     };
-    group_above(map, parent, item)
+    let into = group_above(map, parent, item)?;
+    if let Outline::Group(id) = item {
+        map.can_nest(id, Some(into))?;
+    }
+    Ok(into)
 }
 /// Computes the parent and following layer used by the real layer outdent.
 fn outdent_layer_destination(map: &Map, id: u32) -> Result<(Option<u32>, Option<u32>), String> {
