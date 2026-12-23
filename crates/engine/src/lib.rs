@@ -3176,7 +3176,8 @@ impl Session {
     }
 
     /// Resolves only existing edit contracts, never an Inputs dependency as a write target.
-    /// Selection-wide commands retain their existing active-layer preflight.
+    /// Selection-wide commands retain their existing active-layer preflight, except Delete, which is
+    /// judged by the layers it deletes from.
     fn edit_preflight_target(
         &self,
         spec: &CommandSpec,
@@ -3190,6 +3191,11 @@ impl Session {
         }
         if spec.id == "edit.addPoint" {
             return cmd::edit::point_target(self, params);
+        }
+        if spec.id == "edit.delete" {
+            // Every layer's selected features go: one read in place among them refuses it.
+            let selected = self.map().layers.iter().filter(|l| !l.selection.is_empty());
+            return Ok(selected.max_by_key(|l| l.is_streamed()).map(|l| l.id));
         }
         if spec.mutates && edits_features(spec.id) {
             let p = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
