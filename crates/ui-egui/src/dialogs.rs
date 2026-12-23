@@ -63,8 +63,8 @@ pub struct Dialogs {
     pub projection_layer: Option<u32>,
     /// Map-local layer IDs require the dialog to retain its original project and map as well.
     pub projection_map: Option<MapOwner>,
-    /// The layer Add Field and Calculate Field act on (its id and live instance), captured when
-    /// they open: changing what Layers selects must not retarget them.
+    /// The layer Add Field, Calculate Field and Select By Attributes act on (its id and live
+    /// instance), captured when they open: changing what Layers selects must not retarget them.
     pub field_layer: Option<(u32, u64)>,
     /// The map `field_layer` lives in: its ids are only good while that map is in view.
     pub field_map: Option<MapOwner>,
@@ -324,6 +324,12 @@ impl Dialogs {
         }
     }
 
+    /// The layer Select By Attributes reads and selects in: the one it was opened on while its name
+    /// is the one chosen, as another layer may have that name too, else the first of the name.
+    fn chosen_layer<'a>(&self, s: &'a Session) -> Option<&'a rustgis_engine::map::Layer> {
+        self.field_target(s).filter(|l| l.name == self.layer).or_else(|| s.map().layer_by_name(&self.layer))
+    }
+
     /// The name of the layer or standalone table Add Field and Calculate Field act on; None once
     /// it is gone.
     fn field_target_name<'a>(&self, s: &'a Session) -> Option<&'a str> {
@@ -359,10 +365,10 @@ impl Dialogs {
         self.open_for(which, s, None)
     }
 
-    /// Opens Add Field or Calculate Field on layer `id`, as its attribute table asks: the layer
-    /// stays the target while the dialog is open, whatever Layers selects.
+    /// Opens Add Field, Calculate Field or Select By Attributes on layer `id`, as its attribute
+    /// table asks: the layer stays the target while the dialog is open, whatever Layers selects.
     pub fn open_on_layer(&mut self, which: &str, s: &Session, id: u32) -> Result<(), String> {
-        if !matches!(which, "addField" | "calculateField") {
+        if !matches!(which, "addField" | "calculateField" | "selectByAttributes") {
             return Err(i18n::fmt("dialog '{which}' doesn't open on a layer", &[("which", which)]));
         }
         self.open_for(which, s, Some(id))
@@ -442,10 +448,14 @@ impl Dialogs {
         let opened = self.opened + 1;
         *self = Dialogs { open: Some(name), mode: "new", edit: which == "pgAddLayer", reset_collapse: true, opened, ..Dialogs::default() };
         self.layer = active.or_else(|| s.map().layers.first()).map(|l| l.name.clone()).unwrap_or_default();
-        if matches!(name, "addField" | "calculateField")
-            && layer.is_some()
-            && let Some(l) = active
-        {
+        // Select By Attributes has a box for its layer, so it keeps the one it opens on however it
+        // is opened; the other two follow Layers unless a layer was named.
+        let captured = match name {
+            "selectByAttributes" => active.or_else(|| s.map().layers.first()),
+            "addField" | "calculateField" if layer.is_some() => active,
+            _ => None,
+        };
+        if let Some(l) = captured {
             self.field_layer = Some((l.id, l.instance_id()));
             self.field_map = Some(MapOwner::of(s));
         }
@@ -3685,7 +3695,7 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
     });
     let input_label = ui.label(egui::RichText::new(tl!("Where")).font(semibold(12.5)));
     // Suggestions as it's typed: the fields, functions, variables and keywords (#1240).
-    let ds = app.session.map().layer_by_name(&app.dialogs.layer).map(|l| &l.dataset);
+    let ds = app.dialogs.chosen_layer(&app.session).map(|l| &l.dataset);
     let id = egui::Id::unique("sba_where");
     let edit = crate::exprcomplete::expr_edit_lines(ui, id, &mut app.dialogs.text, ds, |text| {
         text_box(text)
@@ -3717,10 +3727,8 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
     // Counted once per clause and set of rows, off the frame (#2946); nothing while a word is
     // still being chosen, nor for an empty clause.
     let dialogs = &mut app.dialogs;
-    let shown = app
-        .session
-        .map()
-        .layer_by_name(&dialogs.layer)
+    let shown = dialogs
+        .chosen_layer(&app.session)
         .filter(|_| !offering && !dialogs.text.trim().is_empty())
         .map(|l| dialogs.matching.of(ui.ctx(), &dialogs.text, &l.name, &l.dataset, !cfg!(target_arch = "wasm32")));
     match shown {
@@ -3743,7 +3751,7 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
         None => {}
     }
     buttons(app, ui, "Apply", |app| {
-        let layer = app.dialogs.layer.clone();
+        let layer = app.dialogs.chosen_layer(&app.session).map_or_else(|| json!(app.dialogs.layer), |l| json!(l.id));
         app.run("select.byAttributes", json!({"layer": layer, "where": app.dialogs.text, "mode": app.dialogs.mode})).map(|_| ())
     })
 }
@@ -4493,6 +4501,55 @@ mod tests {
         }
         assert_eq!(h.state().dialogs.matching.starts, 1, "not counted again by frames");
         assert!(h.query_by_label("Valid expression · 14 matching rows").is_some(), "the number as before");
+    }
+
+    /// Two layers may have one name: the dialog reads and selects in the one it was opened on, from
+    /// its table or as the layer picked in Layers, and in another once its name is chosen.
+    #[test]
+    fn select_by_attributes_keeps_its_layer_among_two_of_one_name() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value};
+        for from_table in [true, false] {
+            let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+            let mut add = |name: &str, field: &str| {
+                let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new(field, FieldType::Integer)]);
+                (1..=3).for_each(|v| ds.push(None, vec![Value::Int(v)]));
+                app.session.map_mut().add_dataset(ds)
+            };
+            let [below, above, lakes] = [("Places", "pop"), ("Places", "height"), ("Lakes", "depth")].map(|(name, field)| add(name, field));
+            let mut open = json!({"name": "selectByAttributes"});
+            app.session.active_layer = Some(below);
+            if from_table {
+                app.session.active_layer = Some(above);
+                open["layer"] = json!(below);
+            }
+            app.run("ui.dialog", open).unwrap();
+            // Another layer picked in Layers while the dialog is open doesn't change its layer.
+            app.session.active_layer = Some(above);
+            app.dialogs.text = "pop > 1".into();
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            let field = |name: &str| h.query_by_role_and_label(Role::Button, name).is_some();
+            assert!(field("pop") && !field("height"), "its fields, from its table: {from_table}");
+            counted(&mut h);
+            assert!(h.query_by_label("Valid expression · 2 matching rows").is_some(), "its rows");
+            h.get_by_role_and_label(Role::Button, "Apply").click();
+            h.run_steps(2);
+            let selected = |h: &egui_kittest::Harness<'static, RustGisApp>| {
+                [below, above, lakes].map(|id| h.state().session.map().layer(id).unwrap().selection.clone())
+            };
+            assert_eq!(h.state().dialogs.error, None);
+            assert_eq!(selected(&h), [vec![1, 2], vec![], vec![]], "from its table: {from_table}");
+
+            h.state_mut().run("ui.dialog", json!({"name": "selectByAttributes", "layer": below})).unwrap();
+            h.state_mut().dialogs.layer = "Lakes".into();
+            h.state_mut().dialogs.text = "depth = 1".into();
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::Button, "Apply").click();
+            h.run_steps(2);
+            assert_eq!(selected(&h), [vec![], vec![], vec![0]], "another chosen in the dialog");
+        }
     }
 
     /// An edit to the layer, another clause or another layer is counted again; none is answered

@@ -8972,24 +8972,15 @@ impl RustGisApp {
                     self.dialogs.open_on_table(which, &self.session, id)?;
                     return Ok(Value::Null);
                 }
-                // Add Field and Calculate Field opened from a layer table act on its layer, like
-                // Calculate Geometry; the dialog keeps it while it is open.
-                if matches!(which, "addField" | "calculateField") && p.get("layer").is_some_and(|v| !v.is_null()) {
+                // Add Field, Calculate Field and Select By Attributes opened from a layer table act on
+                // its layer, like Calculate Geometry; the dialog keeps it while it is open. Select By
+                // Attributes opened as a failure's fix targets the layer that failed.
+                if matches!(which, "addField" | "calculateField" | "selectByAttributes") && p.get("layer").is_some_and(|v| !v.is_null()) {
                     let id = self.session.layer_id(p)?;
                     self.dialogs.open_on_layer(which, &self.session, id)?;
                     return Ok(Value::Null);
                 }
-                // Select By Attributes opened as a failure's fix targets the layer that failed.
-                let select_layer = if which == "selectByAttributes" && p.get("layer").is_some_and(|v| !v.is_null()) {
-                    let id = self.session.layer_id(p)?;
-                    self.session.map().layer(id).map(|l| l.name.clone())
-                } else {
-                    None
-                };
                 self.dialogs.open(which, &self.session)?;
-                if let Some(layer) = select_layer {
-                    self.dialogs.layer = layer;
-                }
                 // Rename Map / Rename Layout remember which one (`target`, by name; default the
                 // one in view), so renaming another from the Browser leaves the view alone.
                 if matches!(which, "renameMap" | "renameLayout") {
