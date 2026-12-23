@@ -66,8 +66,8 @@ pub struct Dialogs {
     /// The layer Add Field, Calculate Field and Select By Attributes act on (its id and live
     /// instance), captured when they open: changing what Layers selects must not retarget them.
     pub field_layer: Option<(u32, u64)>,
-    /// The name of `field_layer` in Select By Attributes' box: while it is the one chosen, the dialog
-    /// acts on that layer, and on no other of the name.
+    /// The name of `field_layer` in Select By Attributes' box: another name there is another layer
+    /// chosen ([`Self::keep_chosen_layer`]).
     pub field_layer_name: String,
     /// The map `field_layer` lives in: its ids are only good while that map is in view.
     pub field_map: Option<MapOwner>,
@@ -327,16 +327,25 @@ impl Dialogs {
         }
     }
 
-    /// Whether the name chosen in Select By Attributes is still that of the layer it was opened on.
+    /// Whether Select By Attributes' box still names the layer it holds: no other was chosen since.
     fn keeps_layer(&self) -> bool {
         self.field_layer.is_some() && self.layer == self.field_layer_name
     }
 
-    /// The layer Select By Attributes reads and selects in: the one it was opened on while its name
-    /// is the one chosen, as another layer may have that name too (None once it is gone), else the
-    /// first of the name.
+    /// The layer Select By Attributes reads and selects in: the one it holds, as another layer may
+    /// have its name too (None once it is gone), else the first of the name just chosen.
     fn chosen_layer<'a>(&self, s: &'a Session) -> Option<&'a rustgis_engine::map::Layer> {
         if self.keeps_layer() { self.field_target(s) } else { s.map().layer_by_name(&self.layer) }
+    }
+
+    /// Holds the layer chosen in Select By Attributes itself, so that it stays the one whatever is
+    /// renamed while the dialog is open. Its box follows its name.
+    fn keep_chosen_layer(&mut self, s: &Session) {
+        let Some(l) = self.chosen_layer(s) else { return };
+        self.layer.clone_from(&l.name);
+        self.field_layer_name.clone_from(&l.name);
+        self.field_layer = Some((l.id, l.instance_id()));
+        self.field_map = Some(MapOwner::of(s));
     }
 
     /// The name of the layer or standalone table Add Field and Calculate Field act on; None once
@@ -3666,16 +3675,7 @@ pub(crate) fn field_chips_with(
 }
 
 fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> bool {
-    // The layer it was opened on may be renamed while it is open: the same layer, under its new name.
-    let kept = app.dialogs.keeps_layer();
-    if app.dialogs.field_layer.is_some()
-        && let Some(l) = app.dialogs.field_target(&app.session)
-    {
-        app.dialogs.field_layer_name.clone_from(&l.name);
-        if kept {
-            app.dialogs.layer.clone_from(&l.name);
-        }
-    }
+    app.dialogs.keep_chosen_layer(&app.session);
     let layers: Vec<String> = app.session.map().layers.iter().map(|l| l.name.clone()).collect();
     egui::Grid::new("sba").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let input_label = ui.label(tl!("Input Rows"));
@@ -4647,6 +4647,16 @@ mod tests {
         h.get_by_role_and_label(Role::Button, "Apply").click();
         h.run_steps(2);
         assert_eq!([below, above, lakes].map(|id| selected(&h, id)), [vec![0], vec![], vec![]]);
+        // Nor does the layer it was opened on take the place of the one chosen by taking its name.
+        h.state_mut().run("ui.dialog", json!({"name": "selectByAttributes", "layer": lakes})).unwrap();
+        h.state_mut().dialogs.layer = "Places".into();
+        h.run_steps(2);
+        h.state_mut().run("layer.rename", json!({"layer": lakes, "name": "Places"})).unwrap();
+        h.state_mut().dialogs.text = "height = 2".into();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Apply").click();
+        h.run_steps(2);
+        assert_eq!([below, above, lakes].map(|id| selected(&h, id)), [vec![], vec![1], vec![]]);
     }
 
     /// An edit to the layer, another clause or another layer is counted again; none is answered
