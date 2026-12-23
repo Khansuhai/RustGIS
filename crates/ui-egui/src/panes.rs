@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use egui::{Align2, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
 use rustgis_engine::Session;
 use rustgis_engine::analysis::{ParamKind, tools};
-use rustgis_engine::cmd::group::indent_destination;
+use rustgis_engine::cmd::group::can_indent;
 use rustgis_engine::cmd::layer::hidden_fill_opacity;
 use rustgis_engine::data::GeometryType;
 use rustgis_engine::map::effects::{HeatMap, bin_colour, heat_colour};
@@ -1641,8 +1641,8 @@ fn layer_group_row(
             ui.separator();
             // Not while the list is filtered: the group would move among hidden rows.
             let tip = tl!("Into the group just above it, as its last item");
-            let indents = indent_destination(app.session.map(), Outline::Group(group.id)).is_ok();
-            if ui.add_enabled(reorder && indents, egui::Button::new(tl!("Indent"))).on_hover_text(tip).clicked() {
+            let indents = reorder && can_indent(app.session.map(), Outline::Group(group.id));
+            if ui.add_enabled(indents, egui::Button::new(tl!("Indent"))).on_hover_text(tip).clicked() {
                 let _ = app.run("group.indent", json!({"group": group.id}));
                 ui.close();
             }
@@ -2971,8 +2971,8 @@ fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
         ui.close();
     }
     let tip = tl!("Into the group just above it, as its last item");
-    let indents = !service_child && indent_destination(app.session.map(), Outline::Layer(l.id)).is_ok();
-    if ui.add_enabled(reorder && indents, egui::Button::new(tl!("Indent"))).on_hover_text(tip).clicked() {
+    let indents = reorder && !service_child && can_indent(app.session.map(), Outline::Layer(l.id));
+    if ui.add_enabled(indents, egui::Button::new(tl!("Indent"))).on_hover_text(tip).clicked() {
         let _ = app.run("layer.indent", json!({"layer": l.id}));
         ui.close();
     }

@@ -403,18 +403,31 @@ fn destination_group(map: &Map, p: &Value) -> Result<Option<u32>, String> {
         Some(_) => group_id(map, p).map(Some),
     }
 }
-/// Finds the existing group immediately above an outline item at its current level, with room for
-/// the item: where Indent puts it. The Layers pane's menus offer Indent where this finds one.
-pub fn indent_destination(map: &Map, item: Outline) -> Result<u32, String> {
+/// Finds the existing group immediately above an outline item at its current level.
+fn indent_destination(map: &Map, item: Outline) -> Result<u32, String> {
     let parent = match item {
         Outline::Layer(id) => map.group_of(id).map(|g| g.id),
         Outline::Group(id) => map.group(id).and_then(|g| g.parent),
     };
-    let into = group_above(map, parent, item)?;
-    if let Outline::Group(id) = item {
-        map.can_nest(id, Some(into))?;
+    group_above(map, parent, item)
+}
+/// Whether Indent can currently move `item` into the group just above it: not a service layer, a
+/// layer group sits immediately above at the same level, and for a group there is room under
+/// [`MAX_GROUP_DEPTH`]. Kept separate from `indent_destination` so strict script planning can
+/// still bind `group.indent` when an earlier step frees nesting depth.
+pub fn can_indent(map: &Map, item: Outline) -> bool {
+    if let Outline::Layer(id) = item
+        && in_service(map, id)
+    {
+        return false;
     }
-    Ok(into)
+    let Ok(into) = indent_destination(map, item) else {
+        return false;
+    };
+    match item {
+        Outline::Layer(_) => true,
+        Outline::Group(id) => map.can_nest(id, Some(into)).is_ok(),
+    }
 }
 /// Computes the parent and following layer used by the real layer outdent.
 fn outdent_layer_destination(map: &Map, id: u32) -> Result<(Option<u32>, Option<u32>), String> {
