@@ -66,6 +66,9 @@ pub struct Dialogs {
     /// The layer Add Field, Calculate Field and Select By Attributes act on (its id and live
     /// instance), captured when they open: changing what Layers selects must not retarget them.
     pub field_layer: Option<(u32, u64)>,
+    /// The name of `field_layer` in Select By Attributes' box: while it is the one chosen, the dialog
+    /// acts on that layer, and on no other of the name.
+    pub field_layer_name: String,
     /// The map `field_layer` lives in: its ids are only good while that map is in view.
     pub field_map: Option<MapOwner>,
     pub geometry: Option<crate::geometrycalc::Form>,
@@ -324,10 +327,16 @@ impl Dialogs {
         }
     }
 
+    /// Whether the name chosen in Select By Attributes is still that of the layer it was opened on.
+    fn keeps_layer(&self) -> bool {
+        self.field_layer.is_some() && self.layer == self.field_layer_name
+    }
+
     /// The layer Select By Attributes reads and selects in: the one it was opened on while its name
-    /// is the one chosen, as another layer may have that name too, else the first of the name.
+    /// is the one chosen, as another layer may have that name too (None once it is gone), else the
+    /// first of the name.
     fn chosen_layer<'a>(&self, s: &'a Session) -> Option<&'a rustgis_engine::map::Layer> {
-        self.field_target(s).filter(|l| l.name == self.layer).or_else(|| s.map().layer_by_name(&self.layer))
+        if self.keeps_layer() { self.field_target(s) } else { s.map().layer_by_name(&self.layer) }
     }
 
     /// The name of the layer or standalone table Add Field and Calculate Field act on; None once
@@ -339,9 +348,9 @@ impl Dialogs {
         }
     }
 
-    /// `p` with what Add Field and Calculate Field act on: `"table"` for a standalone table, else
-    /// `"layer"` for the one they captured. Refused once that map or layer is gone, so nothing
-    /// is written to another one.
+    /// `p` with what Add Field, Calculate Field and Select By Attributes act on: `"table"` for a
+    /// standalone table, else `"layer"` for the one they captured. Refused once that map or layer is
+    /// gone, so nothing is written to or selected in another one.
     fn on_field(&self, s: &Session, p: Value) -> Result<Value, String> {
         let mut p = self.on_table(s, p)?;
         if self.table.is_some() {
@@ -457,6 +466,7 @@ impl Dialogs {
         };
         if let Some(l) = captured {
             self.field_layer = Some((l.id, l.instance_id()));
+            self.field_layer_name.clone_from(&l.name);
             self.field_map = Some(MapOwner::of(s));
         }
         match name {
@@ -3656,6 +3666,13 @@ pub(crate) fn field_chips_with(
 }
 
 fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> bool {
+    // Renamed while the dialog is open on it: the same layer, under its new name.
+    if app.dialogs.keeps_layer()
+        && let Some(l) = app.dialogs.field_target(&app.session)
+    {
+        app.dialogs.layer.clone_from(&l.name);
+        app.dialogs.field_layer_name.clone_from(&l.name);
+    }
     let layers: Vec<String> = app.session.map().layers.iter().map(|l| l.name.clone()).collect();
     egui::Grid::new("sba").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let input_label = ui.label(tl!("Input Rows"));
@@ -3751,8 +3768,11 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
         None => {}
     }
     buttons(app, ui, "Apply", |app| {
-        let layer = app.dialogs.chosen_layer(&app.session).map_or_else(|| json!(app.dialogs.layer), |l| json!(l.id));
-        app.run("select.byAttributes", json!({"layer": layer, "where": app.dialogs.text, "mode": app.dialogs.mode})).map(|_| ())
+        let mut p = json!({"layer": app.dialogs.layer, "where": app.dialogs.text, "mode": app.dialogs.mode});
+        if app.dialogs.keeps_layer() {
+            p = app.dialogs.on_field(&app.session, p)?;
+        }
+        app.run("select.byAttributes", p).map(|_| ())
     })
 }
 
@@ -4503,21 +4523,24 @@ mod tests {
         assert!(h.query_by_label("Valid expression · 14 matching rows").is_some(), "the number as before");
     }
 
+    /// Adds a layer of three rows, 1 to 3 in `field`, on top of the map in view; returns its id.
+    fn add(app: &mut RustGisApp, name: &str, field: &str) -> u32 {
+        use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value};
+        let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new(field, FieldType::Integer)]);
+        (1..=3).for_each(|v| ds.push(None, vec![Value::Int(v)]));
+        app.session.map_mut().add_dataset(ds)
+    }
+
     /// Two layers may have one name: the dialog reads and selects in the one it was opened on, from
     /// its table or as the layer picked in Layers, and in another once its name is chosen.
     #[test]
     fn select_by_attributes_keeps_its_layer_among_two_of_one_name() {
         use egui::accesskit::Role;
         use egui_kittest::kittest::Queryable;
-        use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value};
         for from_table in [true, false] {
             let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
-            let mut add = |name: &str, field: &str| {
-                let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new(field, FieldType::Integer)]);
-                (1..=3).for_each(|v| ds.push(None, vec![Value::Int(v)]));
-                app.session.map_mut().add_dataset(ds)
-            };
-            let [below, above, lakes] = [("Places", "pop"), ("Places", "height"), ("Lakes", "depth")].map(|(name, field)| add(name, field));
+            let [below, above, lakes] =
+                [("Places", "pop"), ("Places", "height"), ("Lakes", "depth")].map(|(name, field)| add(&mut app, name, field));
             let mut open = json!({"name": "selectByAttributes"});
             app.session.active_layer = Some(below);
             if from_table {
@@ -4550,6 +4573,63 @@ mod tests {
             h.run_steps(2);
             assert_eq!(selected(&h), [vec![], vec![], vec![0]], "another chosen in the dialog");
         }
+    }
+
+    /// Once the layer Select By Attributes was opened on is gone, or another map is in view, Apply is
+    /// refused as Add Field's is, though a layer of that name is there.
+    #[test]
+    fn select_by_attributes_refuses_once_its_layer_is_gone() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        for (command, why) in [("layer.remove", "no longer in the map"), ("map.new", "active project or map changed")] {
+            let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+            let below = add(&mut app, "Places", "pop");
+            let mut other = add(&mut app, "Places", "height");
+            app.run("ui.dialog", json!({"name": "selectByAttributes", "layer": below})).unwrap();
+            app.run(command, json!({"layer": below, "name": "Second"})).unwrap();
+            if command == "map.new" {
+                other = add(&mut app, "Places", "height");
+            }
+            app.dialogs.text = "height > 1".into();
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            assert!(h.query_by_role_and_label(Role::Button, "height").is_none(), "{command}: another layer's fields");
+            h.get_by_role_and_label(Role::Button, "Apply").click();
+            h.run_steps(2);
+            let error = h.state().dialogs.error.clone().unwrap_or_default();
+            assert!(error.contains(why), "{command}: {error:?}");
+            assert!(h.state().session.map().layer(other).unwrap().selection.is_empty(), "{command}");
+        }
+    }
+
+    /// Renamed while Select By Attributes is open on it, a layer is still the one it selects in.
+    #[test]
+    fn select_by_attributes_follows_its_layers_new_name() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        let [below, above] = ["pop", "height"].map(|field| add(&mut app, "Places", field));
+        app.run("ui.dialog", json!({"name": "selectByAttributes", "layer": below})).unwrap();
+        app.run("layer.rename", json!({"layer": below, "name": "Towns"})).unwrap();
+        app.dialogs.text = "pop > 1".into();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.layer, "Towns");
+        h.get_by_role_and_label(Role::Button, "Apply").click();
+        h.run_steps(2);
+        let selected = |h: &egui_kittest::Harness<'static, RustGisApp>, id| h.state().session.map().layer(id).unwrap().selection.clone();
+        assert_eq!(h.state().dialogs.error, None);
+        assert_eq!([below, above].map(|id| selected(&h, id)), [vec![1, 2], vec![]]);
+        // The other layer still has the old name: chosen, it is the one.
+        h.state_mut().run("ui.dialog", json!({"name": "selectByAttributes", "layer": below})).unwrap();
+        h.state_mut().run("layer.rename", json!({"layer": below, "name": "Villages"})).unwrap();
+        h.run_steps(2);
+        h.state_mut().dialogs.layer = "Places".into();
+        h.state_mut().dialogs.text = "height = 3".into();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Apply").click();
+        h.run_steps(2);
+        assert_eq!([below, above].map(|id| selected(&h, id)), [vec![], vec![2]]);
     }
 
     /// An edit to the layer, another clause or another layer is counted again; none is answered
