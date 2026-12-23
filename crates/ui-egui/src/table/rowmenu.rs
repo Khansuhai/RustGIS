@@ -201,24 +201,32 @@ fn read_layer_row(app: &RustGisApp, view: ViewKey, row: usize) -> Option<LayerRo
 
 /// Makes the rows the menu acts on the whole selection of the map, which is what Zoom To
 /// Selection, Copy and Delete take: the layer's selection when `row` is in it, else `row` alone,
-/// with nothing selected in other layers. False when that selection couldn't be made, so the
-/// command isn't run on another.
-fn select_acted(app: &mut RustGisApp, layer: u32, row: usize) -> bool {
+/// with nothing selected in other layers. Returns `None` when that selection couldn't be made,
+/// `Some(false)` when it was already that selection, and `Some(true)` when `select.rows` ran.
+fn select_acted(app: &mut RustGisApp, layer: u32, row: usize) -> Option<bool> {
     let map = app.session.map();
-    let Some(l) = map.layer(layer) else { return false };
+    let l = map.layer(layer)?;
     let selected = l.selection.contains(&row);
     if selected && map.layers.iter().all(|o| o.id == layer || o.selection.is_empty()) {
-        return true;
+        return Some(false);
     }
     let rows = if selected { l.selection.clone() } else { vec![row] };
-    app.run("select.rows", json!({"layer": layer, "rows": rows, "mode": "new"})).is_ok()
+    app.run("select.rows", json!({"layer": layer, "rows": rows, "mode": "new"})).is_ok().then_some(true)
 }
 
-/// Runs `command` on the rows the menu acts on (see [`select_acted`]).
+/// Runs `command` on the rows the menu acts on (see [`select_acted`]). If `select_acted` narrowed
+/// the selection and `command` fails, restores the prior selections and discards the preparatory
+/// Select Rows step.
 pub(super) fn run_on_acted(app: &mut RustGisApp, layer: u32, row: usize, command: &str) {
-    if select_acted(app, layer, row) {
-        // A refusal is said by `run`.
-        let _ = app.run(command, serde_json::Value::Null);
+    let state_before = app.session.state();
+    let prior: Vec<(u32, Vec<usize>)> =
+        app.session.map().layers.iter().filter(|l| !l.selection.is_empty()).map(|l| (l.id, l.selection.clone())).collect();
+    let Some(changed) = select_acted(app, layer, row) else { return };
+    // A refusal is said by `run`.
+    if app.run(command, serde_json::Value::Null).is_err() && changed && !app.session.discard_last_undo("Select Rows", state_before) {
+        for l in &mut app.session.map_mut().layers {
+            l.selection = prior.iter().find(|(id, _)| *id == l.id).map(|(_, rows)| rows.clone()).unwrap_or_default();
+        }
     }
 }
 

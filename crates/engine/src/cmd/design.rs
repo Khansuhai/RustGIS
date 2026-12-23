@@ -306,8 +306,14 @@ pub(crate) fn need_editable_selection_or_graphics(s: &Session) -> Option<&'stati
 /// Whether a layer's features are deleted with editing off: a graphics layer with no data design.
 /// [`apply`] keeps a deleted row in the layer's archive and checks its constraints, which a layer
 /// with a design needs editing for.
-pub fn deletes_without_editing(l: &rustgis_map::Layer) -> bool {
+pub(crate) fn deletes_without_editing(l: &rustgis_map::Layer) -> bool {
     l.graphics && l.design.is_empty()
+}
+
+/// Why a layer's rows cannot be deleted with the map's current editing setting: editing is off and
+/// the layer is not a plain graphics layer.
+pub fn layer_delete_disabled(s: &Session, l: &rustgis_map::Layer) -> Option<&'static str> {
+    (!s.map().editing.settings.enabled && !deletes_without_editing(l)).then_some(EDITING_DISABLED)
 }
 
 /// Most edits an archive keeps.

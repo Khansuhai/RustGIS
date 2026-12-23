@@ -3194,8 +3194,7 @@ impl Session {
         }
         if spec.id == "edit.delete" {
             // Every layer's selected features go: one read in place among them refuses it.
-            let selected = self.map().layers.iter().filter(|l| !l.selection.is_empty());
-            return Ok(selected.max_by_key(|l| l.is_streamed()).map(|l| l.id));
+            return Ok(self.map().layers.iter().find(|l| !l.selection.is_empty() && l.is_streamed()).map(|l| l.id));
         }
         if spec.mutates && edits_features(spec.id) {
             let p = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
@@ -3298,7 +3297,8 @@ impl Session {
     /// A command run by another (a script's, a task's step) isn't checked: its history belongs to
     /// the command running it, which may still roll back. A table edit the desktop runs in the
     /// background is checked when its work starts ([`cmd::reads::ReadAhead::refresh_table_input`]).
-    /// An edit of several layers is measured by the one it names, and memory outside the project
+    /// An edit of several layers is measured by the one it names (except Delete, which sums every
+    /// selected layer), and memory outside the project
     /// (results, caches, the clipboard) is left to the quarter [`rustgis_data::memory::usable`]
     /// keeps free.
     pub(crate) fn room_for_edit(
@@ -3318,7 +3318,55 @@ impl Session {
         {
             return Ok(None);
         }
-        let edit_layer = layer_id.and_then(|id| self.project.map().layer(id)).filter(|l| !l.is_streamed());
+        let (name, full_copy, why, prepared_column_bytes) = if id == "edit.delete" && table.is_none() {
+            let mut full_copy: u64 = 0;
+            let mut count = 0usize;
+            let mut name = String::new();
+            for l in &self.project.map().layers {
+                if l.selection.is_empty() || l.is_streamed() {
+                    continue;
+                }
+                full_copy = full_copy.saturating_add(self.undo_memory.rows_bytes(&l.dataset.features));
+                if count == 0 {
+                    name = l.name.clone();
+                }
+                count += 1;
+            }
+            if count == 0 {
+                return Ok(None);
+            }
+            if count > 1 {
+                (format!("{count} layers"), full_copy, "the edit copies their rows", 0)
+            } else {
+                (name, full_copy, "the edit copies its rows", 0)
+            }
+        } else {
+            let edit_layer = layer_id.and_then(|id| self.project.map().layer(id)).filter(|l| !l.is_streamed());
+            let target = match table {
+                Some(t) => self.project.table(t).map(|t| (t.dataset.name.clone(), t.dataset.features.clone(), false)),
+                None => edit_layer.map(|l| (l.name.clone(), l.dataset.features.clone(), l.edit_versions().is_some())),
+            };
+            let Some((name, features, versioned)) = target else { return Ok(None) };
+            let keys = if versioned && matches!(id, "edit.addField" | "edit.deleteField") {
+                source_id_set_bytes(features.len()) as u64
+            } else {
+                0
+            };
+            let (edit_bytes, why) = match id {
+                "edit.addField" if keys > 0 => {
+                    (features.column_edit_bytes(true) as u64, "the edit allocates a column, table indexes and source row keys")
+                }
+                "edit.addField" => (features.column_edit_bytes(true) as u64, "the edit allocates a new column and table indexes"),
+                "edit.deleteField" if keys > 0 => {
+                    (features.column_edit_bytes(false) as u64, "the edit allocates table indexes and source row keys")
+                }
+                "edit.deleteField" => (features.column_edit_bytes(false) as u64, "the edit copies the table indexes"),
+                _ => (self.undo_memory.rows_bytes(&features), "the edit copies its rows"),
+            };
+            let full_copy = edit_bytes.saturating_add(keys);
+            let prepared_column_bytes = if keys > 0 && id == "edit.addField" { edit_bytes } else { 0 };
+            (name, full_copy, why, prepared_column_bytes)
+        };
         let calculation = |budget: &mut undo_memory::Budget, below| {
             // The Undo snapshot clones design data even for layers the calculation does not edit.
             if cmd::reads::is_layer_calculation(id, params)
@@ -3329,32 +3377,14 @@ impl Session {
                     .chain(self.project.offline_areas.iter().map(|area| &area.data))
                     .all(|map| map.layers.iter().all(|layer| layer.design.is_empty()))
             {
-                edit_layer.map_or(Ok(None), |layer| cmd::edit::layer_calculation_bytes(layer, params, budget, below))
+                layer_id
+                    .and_then(|id| self.project.map().layer(id))
+                    .filter(|l| !l.is_streamed())
+                    .map_or(Ok(None), |layer| cmd::edit::layer_calculation_bytes(layer, params, budget, below))
             } else {
                 Ok(None)
             }
         };
-        let target = match table {
-            Some(t) => self.project.table(t).map(|t| (t.dataset.name.clone(), t.dataset.features.clone(), false)),
-            None => edit_layer.map(|l| (l.name.clone(), l.dataset.features.clone(), l.edit_versions().is_some())),
-        };
-        let Some((name, features, versioned)) = target else { return Ok(None) };
-        let keys =
-            if versioned && matches!(id, "edit.addField" | "edit.deleteField") { source_id_set_bytes(features.len()) as u64 } else { 0 };
-        let (edit_bytes, why) = match id {
-            "edit.addField" if keys > 0 => {
-                (features.column_edit_bytes(true) as u64, "the edit allocates a column, table indexes and source row keys")
-            }
-            "edit.addField" => (features.column_edit_bytes(true) as u64, "the edit allocates a new column and table indexes"),
-            "edit.deleteField" if keys > 0 => {
-                (features.column_edit_bytes(false) as u64, "the edit allocates table indexes and source row keys")
-            }
-            "edit.deleteField" => (features.column_edit_bytes(false) as u64, "the edit copies the table indexes"),
-            _ => (self.undo_memory.rows_bytes(&features), "the edit copies its rows"),
-        };
-        let full_copy = edit_bytes.saturating_add(keys);
-        let prepared_column_bytes = if keys > 0 && id == "edit.addField" { edit_bytes } else { 0 };
-        drop(features);
         // Reads kept for tools only save reading their files again: they go before any history,
         // and before the edit is refused.
         let kept = self.kept_read.bytes();
@@ -5601,6 +5631,17 @@ impl Session {
 
     /// Restores the newest Undo snapshot, keeping the outgoing project's allocations for Redo.
     pub(crate) fn undo(&mut self) -> bool {
+        self.pop_undo(true)
+    }
+
+    /// Rolls back the newest Undo step when its label and prior state match, without pushing it to
+    /// Redo. Used when a UI helper ran a preparatory step (such as narrowing the selection) before
+    /// a follow-up command that then failed.
+    pub fn discard_last_undo(&mut self, label: &str, before_state: u64) -> bool {
+        if self.undo.last().is_some_and(|step| step.2 == label && step.4 == before_state) { self.pop_undo(false) } else { false }
+    }
+
+    fn pop_undo(&mut self, keep_redo: bool) -> bool {
         // A step moved inside a command that fails is somewhere else in the history after it.
         self.attempt.disturbed = true;
         self.merged = None;
@@ -5632,18 +5673,11 @@ impl Session {
             self.mark_unsaved();
         }
         let kept = self.keep_read_rows(&mut cur);
-        let allocations = undo_memory::SnapshotMemory::of(&cur);
-        self.redo.push((
-            cur,
-            was,
-            label,
-            actor,
-            std::mem::replace(&mut self.state, state),
-            files,
-            old_trust,
-            old_constructions,
-            allocations,
-        ));
+        let prev_state = std::mem::replace(&mut self.state, state);
+        if keep_redo {
+            let allocations = undo_memory::SnapshotMemory::of(&cur);
+            self.redo.push((cur, was, label, actor, prev_state, files, old_trust, old_constructions, allocations));
+        }
         self.touch_geometry_except(&kept);
         true
     }

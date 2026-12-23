@@ -10,13 +10,13 @@ use std::sync::Weak;
 
 use egui::{Sense, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
-use rustgis_engine::cmd::design::deletes_without_editing;
+use rustgis_engine::cmd::design::layer_delete_disabled;
 use rustgis_engine::data::value::cmp_values;
 use rustgis_engine::data::{Dataset, Field, ValueRef};
 use serde_json::{Value, json};
 
 use crate::theme::{Tokens, semibold};
-use crate::widgets::{small, small_for, small_for_clicked, small_local, why_disabled};
+use crate::widgets::{small, small_for, small_for_clicked, small_local};
 use crate::{RustGisApp, icons};
 pub(crate) use cursor::take_keys;
 
@@ -189,11 +189,11 @@ pub(crate) fn layer_delete_refusal(app: &RustGisApp, layer: u32) -> Option<&'sta
 }
 
 /// Why no row of `l` can be deleted now, whatever is selected in other layers. With editing off,
-/// graphics are deleted all the same.
+/// graphics are deleted all the same. Returns an untranslated catalog key so callers translate it
+/// once in the form they need (display form for menus, logical form for `i18n::fmt`).
 fn row_delete_refusal(app: &RustGisApp, l: &rustgis_engine::map::Layer) -> Option<&'static str> {
-    let editing = if deletes_without_editing(l) { None } else { why_disabled(app, "edit.delete") };
-    editing.or_else(|| {
-        l.is_streamed().then(|| tl_raw!("This layer is read in place from its file. Use Load All Features in the Layers pane to edit it."))
+    layer_delete_disabled(&app.session, l).or_else(|| {
+        l.is_streamed().then_some("This layer is read in place from its file. Use Load All Features in the Layers pane to edit it.")
     })
 }
 
@@ -2816,6 +2816,38 @@ mod tests {
         h.get_by_label("Delete selected rows").click();
         h.run_steps(3);
         assert_eq!(left(&h), [0, 4]);
+    }
+
+    /// With editing off and only a graphics layer selected, a regular layer's table still refuses
+    /// Delete rather than inheriting the graphics layer's edit-off allowance.
+    #[test]
+    fn regular_table_refuses_delete_when_editing_off_even_if_graphics_selected() {
+        let (mut app, id) = places();
+        let text = json!({"shape": "text", "points": [[5.0, 5.0]], "text": "Here"});
+        let graphics = app.run("graphics.add", text).unwrap()["layer"].as_u64().unwrap() as u32;
+        app.run("edit.enable", json!({"on": false})).unwrap();
+        app.run("select.rows", json!({"layer": graphics, "rows": [0], "mode": "new"})).unwrap();
+        let layer = app.session.map().layer(id).unwrap();
+        assert!(row_delete_refusal(&app, layer).is_some(), "regular layer still needs editing");
+    }
+
+    /// If table Delete fails after narrowing the selection (for example when `edit.delete` is
+    /// refused), the prior selections in other layers and the Undo/Redo stacks are preserved.
+    #[test]
+    fn failed_table_delete_restores_other_layers_selection() {
+        let (mut app, id) = places();
+        let other = show_many(&mut app);
+        app.run("select.rows", json!({"layer": id, "rows": [0], "mode": "new"})).unwrap();
+        app.run("select.rows", json!({"layer": other, "rows": [0, 1], "mode": "add"})).unwrap();
+        // Turn editing off so select.rows still runs inside select_acted, then edit.delete fails.
+        app.run("edit.enable", json!({"on": false})).unwrap();
+        let depth_before = app.session.undo_depth();
+        delete_layer_rows(&mut app, id);
+        assert_eq!(app.session.map().layer(id).unwrap().dataset.features.len(), 4, "no row deleted");
+        assert_eq!(app.session.map().layer(id).unwrap().selection, [0], "table layer selection restored");
+        assert_eq!(app.session.map().layer(other).unwrap().selection, [0, 1], "other layer selection restored");
+        assert_eq!(app.session.undo_depth(), depth_before, "no stray Select Rows undo step");
+        assert!(!app.session.can_redo(), "rolled-back Select Rows is not pushed to Redo");
     }
 
     /// An app whose table shows "Places", with fields Name, Note and Rank and editing on: four
