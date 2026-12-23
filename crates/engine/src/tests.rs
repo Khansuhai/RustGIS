@@ -24969,7 +24969,7 @@ fn geocoding_places_and_addresses() {
     let refusing = format!("{}/missing", serve(ANSWER, 2));
     let e = s.run("layer.geocode", &json!({"table": "sites", "address": ["street", "city"], "url": refusing})).unwrap_err();
     assert!(e.contains("none of the addresses"), "{e}");
-    assert!(s.notices.iter().any(|n| n.error && n.text.contains("2 addresses couldn't be looked up")));
+    assert!(s.notices.iter().any(|n| n.error && n.text.contains("2 addresses couldn't be looked up (5 Av. Anatole, Paris: ")));
     // A public server takes a hundred addresses a run.
     let g = Geocoder::new(None, None).unwrap();
     assert!(crate::cmd::geocode::check_batch(&g, 101).unwrap_err().contains("100"));
@@ -25133,10 +25133,16 @@ fn geocoding_skips_addresses_too_long_for_the_server() {
     let r = s
         .run("layer.geocode", &json!({"table": "lang", "address": "address", "provider": "locatieserver", "url": format!("{base}/free")}))
         .unwrap();
-    assert_eq!((r["matched"].as_u64(), r["unmatched"].as_u64()), (Some(1), Some(6)), "{r}");
+    assert_eq!((r["matched"].as_u64(), r["unmatched"].as_u64(), r["failed"].as_u64()), (Some(1), Some(0), Some(6)), "{r}");
+    let ds = &s.map().layer_by_name("lang (geocoded)").unwrap().dataset;
+    let status = ds.field_index("match_status").unwrap();
+    assert_eq!((ds.value(0, status).to_string(), ds.value(6, status).to_string()), ("failed".into(), "matched".into()));
     let failed: Vec<_> = s.notices.iter().filter(|n| n.text.contains("couldn't be looked up")).map(|n| n.text.clone()).collect();
     assert_eq!(failed.len(), 1, "{failed:?}");
-    assert!(failed[0].starts_with("6 addresses") && failed[0].contains("401 characters"), "{failed:?}");
+    assert!(
+        failed[0].starts_with("6 addresses") && failed[0].contains("(ffff") && failed[0].contains("f…: a query of 401 characters"),
+        "{failed:?}"
+    );
     // Only the address that fits was sent.
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
@@ -29962,6 +29968,104 @@ fn a_reopened_zarr_layer_says_its_typed_grid_again() {
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// A slice kept as a GeoTIFF (a window of a folder store, a web store's slice) keeps the system
+/// typed for its store through two reopens, says its shift once and nothing "set aside"; a store
+/// that gives its own system has nothing of the typed one to say, and longitudes and latitudes only
+/// that it isn't used. Heights the typed system gives are said not to be kept (#5540).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_reopened_zarr_geotiff_slice_keeps_its_typed_system() {
+    let _cache = zarr_cache_lock();
+    use rustgis_data::{loss::LossCode, raster};
+    let (bound, geographic, _) = nad27_bound_by_conus();
+    // A datum with no code, which a GeoTIFF reads back as WGS 84, assumed.
+    let local = geographic.replace("North American Datum 1927", "Local Datum").replace(r#",ID["EPSG",6267]"#, "");
+    let utm = raster::wkt::to_wkt(raster::Crs::from_epsg(32617).unwrap()).unwrap();
+    let heights = format!(r#"COMPD_CS["UTM 17N + NAVD88",{utm},VERT_CS["NAVD88",VERT_DATUM["NAVD88",2005],UNIT["metre",1]]]"#);
+    let (none, given) = (json!({}), |code: u32| json!({"epsg_code": code}));
+    for (attrs, projected, typed, shift, other) in [
+        (none.clone(), true, bound.as_str(), 1, None),
+        (none.clone(), true, "EPSG:32617", 0, None),
+        (none.clone(), true, heights.as_str(), 0, Some(LossCode::DroppedVerticalCrs)),
+        (none.clone(), false, bound.as_str(), 0, Some(LossCode::AssumedCrs)),
+        (none.clone(), false, local.as_str(), 0, Some(LossCode::AssumedCrs)),
+        (given(32617), true, bound.as_str(), 0, None),
+        (given(26717), true, bound.as_str(), 0, None),
+    ] {
+        let (dir, path) = zarr_store_with("kept-slice", &attrs, projected);
+        let (mut files, mut folders) = (Vec::new(), vec![std::path::PathBuf::from(&path)]);
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let file = entry.unwrap().path();
+                if file.is_dir() {
+                    folders.push(file);
+                } else {
+                    let key = file.strip_prefix(&path).unwrap().to_str().unwrap().replace('\\', "/");
+                    files.push((format!("/air.zarr/{key}"), std::fs::read(&file).unwrap()));
+                }
+            }
+        }
+        let (base, _) = serve_ranged_files(files);
+        for web in [false, true] {
+            let mut p = json!({"variable": "t", "crs": typed, "index": {"time": 1}});
+            if web {
+                p["url"] = json!(format!("{base}/air.zarr"));
+            } else {
+                p["path"] = json!(path);
+                p["cells"] = json!([0, 0, 3, 3]);
+            }
+            let case = format!("{typed} {attrs} projected={projected} web={web}");
+            let mut s = Session::new(Project::default());
+            let id = s.run("layer.addZarr", &p).unwrap()["layer"].as_u64().unwrap() as u32;
+            // At the grid's second row and column, at each step.
+            let at = json!({"layer": id, "lon": -81.0, "lat": 43.353});
+            let series = typed == "EPSG:32617";
+            if series {
+                assert_eq!(s.run("zarr.series", &at).unwrap()["values"], json!([5.0, 105.0, 205.0]), "{case}");
+            }
+            for open in 1..=2 {
+                let project = dir.join(format!("{open}.rgis")).display().to_string();
+                s.run("project.saveAs", &json!({"path": project})).unwrap();
+                s = Session::new(Project::default());
+                let mark = s.notice_mark();
+                s.run("project.open", &json!({"path": project})).unwrap();
+                let layer = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+                assert!(layer.data.is_some(), "{case} open {open}");
+                assert_eq!(layer.crs.as_deref(), (attrs == none).then_some(typed), "{case} open {open}");
+                let notices = s.notices_since(mark);
+                let said: Vec<_> = notices.iter().filter(|n| n.text.contains("(conus) isn't applied")).collect();
+                assert_eq!(said.len(), shift, "{case} open {open}: {notices:?}");
+                assert!(said.iter().all(|n| n.loss() == Some(LossCode::ApproximatedTransformation)), "{notices:?}");
+                let others = |t: &str| notices.iter().filter(|n| n.text.contains(t)).count();
+                assert_eq!(others("isn't applied") + others("has no conversion"), shift, "{case} open {open}: {notices:?}");
+                assert_eq!((others("is set aside"), others("the definition's")), (0, shift), "{case} open {open}: {notices:?}");
+                let coded = |c| notices.iter().filter(|n| n.loss() == Some(c)).count();
+                for code in [LossCode::DroppedVerticalCrs, LossCode::AssumedCrs] {
+                    assert_eq!(coded(code), usize::from(other == Some(code)), "{case} open {open}: {notices:?}");
+                }
+                // Not a web slice: its project doesn't keep the store's address, so no series reads it.
+                if series && !web {
+                    assert_eq!(s.run("zarr.series", &at).unwrap()["values"], json!([5.0, 105.0, 205.0]), "{case} open {open}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The fixture `schema/fixtures/zarr_slice_crs.rgis` (a web store's slice saved with the system typed
+/// for its store) opens with that system kept and its shift said once, nothing "set aside" (#5540).
+#[test]
+fn the_zarr_slice_crs_fixture_keeps_its_typed_system() {
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("project.openText", &json!({"text": include_str!("../../../schema/fixtures/zarr_slice_crs.rgis")})).unwrap();
+    let layer = s.map().layers.iter().find_map(|l| l.raster.as_ref()).unwrap();
+    assert!(layer.data.is_some() && layer.crs.as_deref().is_some_and(|c| c.starts_with("BOUNDCRS[")), "{:?}", layer.crs);
+    let said = |t: &str| s.notices_since(mark).iter().filter(|n| n.text.contains(t)).count();
+    assert_eq!((said("(conus) isn't applied"), said("is set aside")), (1, 0), "{:?}", s.notices_since(mark));
 }
 
 /// A store by web address is kept in the project as a GeoTIFF, whose keys say the store's geographic
