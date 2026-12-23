@@ -749,6 +749,31 @@ impl Budget {
         Ok((Some(aside).filter(|aside| aside.len() > 0), copy))
     }
 
+    /// Checks whether `copy` bytes can fit once older history is set aside, without mutating
+    /// `undo` or `redo`. Matches the `NoRoom` refusal condition of [`Self::make_room`].
+    pub(crate) fn can_fit(&mut self, live: &Project, undo: &[Step], redo: &[Step], copy: u64, state: u64) -> Result<(), RoomError> {
+        let Some(memory) = self.memory else { return Ok(()) };
+        let Some(usable) = rustgis_data::memory::usable(Some(memory)) else { return Ok(()) };
+        let running = self.in_flight.load(Ordering::Relaxed);
+        let free = (self.free)();
+        let margin = rustgis_data::memory::margin(memory);
+        let live_buffers = self.live_buffer_bytes(live, state);
+        let before = self.held_with_live_buffers(live, undo, redo, live_buffers);
+        let planned = |held: u64, bytes: u64| held.saturating_add(running).saturating_add(bytes) <= usable;
+        let fits = |held: u64, bytes: u64| {
+            copy_fits(usable, running, margin, free.map(|free| free.saturating_add(before.saturating_sub(held))), held, bytes)
+        };
+        if fits(before, copy) {
+            return Ok(());
+        }
+        let open = self.held_with_live_buffers(live, &[], &[], live_buffers);
+        if !fits(open, copy) {
+            let free = if planned(open, copy) { free } else { None };
+            return Err(RoomError::NoRoom { held: open.saturating_add(running), usable, free });
+        }
+        Ok(())
+    }
+
     /// Whether dropping steps to make room is to be said: once a project.
     pub(crate) fn say_room(&mut self) -> bool {
         !std::mem::replace(&mut self.room_said, true)
@@ -2733,5 +2758,25 @@ mod tests {
         assert_eq!(session.run("edit.delete", &json!({})), Ok(json!({"deleted": 1})));
         assert_eq!(session.map().layer(big).unwrap().dataset.features.len(), 1);
         assert!(session.map().layer(tiny).unwrap().dataset.features.is_empty());
+    }
+
+    /// Preflighting a single-layer delete refuses before narrowing selections when the layer does
+    /// not fit in memory, keeping Undo, Redo, selections and the journal state untouched.
+    #[test]
+    fn check_layer_delete_refuses_under_tight_memory_without_mutating_history() {
+        let mut session = session(4096);
+        session.undo_memory.memory = None;
+        let big = session.map().layer_by_name("rows").unwrap().id;
+        edit(&mut session, "b");
+        session.run("edit.undo", &json!({})).unwrap();
+        assert!(session.can_redo());
+        let state_before = session.state();
+        let depth_before = session.undo_depth();
+        session.undo_memory.memory = Some(4);
+        let err = session.check_layer_delete(big).unwrap_err();
+        assert!(err.contains("not enough memory to edit rows: the edit copies its rows"), "{err}");
+        assert_eq!(session.state(), state_before);
+        assert_eq!(session.undo_depth(), depth_before);
+        assert!(session.can_redo(), "Redo history stays intact");
     }
 }

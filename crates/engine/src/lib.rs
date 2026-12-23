@@ -3402,21 +3402,59 @@ impl Session {
             })),
             Err(undo_memory::RoomError::Estimate(err)) => Err(err.to_string()),
             Err(undo_memory::RoomError::NoRoom { held, usable, free }) => {
-                let size = undo_memory::size_said(full_copy);
-                match free {
-                    Some(free) => Err(format!(
-                        "{label}: not enough memory to edit {name}: {why} (about {size}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
-                        undo_memory::size_said(free),
-                        undo_memory::size_said(self.undo_memory.memory.map_or(0, rustgis_data::memory::margin)),
-                    )),
-                    None => Err(format!(
-                        "{label}: not enough memory to edit {name}: {why} (about {size}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
-                        undo_memory::size_said(held),
-                        undo_memory::size_said(usable),
-                    )),
-                }
+                Err(self.no_room_message(label, &name, why, full_copy, held, usable, free))
             }
         }
+    }
+
+    fn no_room_message(&self, label: &str, name: &str, why: &str, full_copy: u64, held: u64, usable: u64, free: Option<u64>) -> String {
+        let size = undo_memory::size_said(full_copy);
+        match free {
+            Some(free) => format!(
+                "{label}: not enough memory to edit {name}: {why} (about {size}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
+                undo_memory::size_said(free),
+                undo_memory::size_said(self.undo_memory.memory.map_or(0, rustgis_data::memory::margin)),
+            ),
+            None => format!(
+                "{label}: not enough memory to edit {name}: {why} (about {size}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
+                undo_memory::size_said(held),
+                undo_memory::size_said(usable),
+            ),
+        }
+    }
+
+    /// Checks whether `edit.delete` can run on `layer` alone (editing setting, streamed status,
+    /// and memory budget) without mutating selections, Undo/Redo history, or the journal.
+    pub fn check_layer_delete(&mut self, layer: u32) -> Result<(), String> {
+        if let Some(why) = self.extensions.blocks("edit.delete") {
+            return Err(why);
+        }
+        self.reclaim_rooms();
+        let Some(l) = self.map().layer(layer) else {
+            return Err("Delete: layer not found".into());
+        };
+        if let Some(why) = cmd::design::layer_delete_disabled(self, l) {
+            return Err(rustgis_data::error::ErrorCode::EditingDisabled.message(format!("Delete: {why}")));
+        }
+        if l.is_streamed() {
+            return Err(streamed_refusal("Delete", &l.name));
+        }
+        if self.depth == 0 && self.undo_memory.memory.is_some() {
+            let name = l.name.clone();
+            let features = l.dataset.features.clone();
+            let full_copy = self.undo_memory.rows_bytes(&features);
+            drop(features);
+            let kept = self.kept_read.bytes();
+            if kept > 0 && !self.undo_memory.fits_as_is(&self.project, &self.undo, &self.redo, full_copy, kept, self.state) {
+                self.kept_read.clear();
+            }
+            if let Err(undo_memory::RoomError::NoRoom { held, usable, free }) =
+                self.undo_memory.can_fit(&self.project, &self.undo, &self.redo, full_copy, self.state)
+            {
+                return Err(self.no_room_message("Delete", &name, "the edit copies its rows", full_copy, held, usable, free));
+            }
+        }
+        Ok(())
     }
 
     /// After an edit that had room made for it: steps it never needed freed (it failed, or wrote
@@ -5631,17 +5669,6 @@ impl Session {
 
     /// Restores the newest Undo snapshot, keeping the outgoing project's allocations for Redo.
     pub(crate) fn undo(&mut self) -> bool {
-        self.pop_undo(true)
-    }
-
-    /// Rolls back the newest Undo step when its label and prior state match, without pushing it to
-    /// Redo. Used when a UI helper ran a preparatory step (such as narrowing the selection) before
-    /// a follow-up command that then failed.
-    pub fn discard_last_undo(&mut self, label: &str, before_state: u64) -> bool {
-        if self.undo.last().is_some_and(|step| step.2 == label && step.4 == before_state) { self.pop_undo(false) } else { false }
-    }
-
-    fn pop_undo(&mut self, keep_redo: bool) -> bool {
         // A step moved inside a command that fails is somewhere else in the history after it.
         self.attempt.disturbed = true;
         self.merged = None;
@@ -5673,11 +5700,18 @@ impl Session {
             self.mark_unsaved();
         }
         let kept = self.keep_read_rows(&mut cur);
-        let prev_state = std::mem::replace(&mut self.state, state);
-        if keep_redo {
-            let allocations = undo_memory::SnapshotMemory::of(&cur);
-            self.redo.push((cur, was, label, actor, prev_state, files, old_trust, old_constructions, allocations));
-        }
+        let allocations = undo_memory::SnapshotMemory::of(&cur);
+        self.redo.push((
+            cur,
+            was,
+            label,
+            actor,
+            std::mem::replace(&mut self.state, state),
+            files,
+            old_trust,
+            old_constructions,
+            allocations,
+        ));
         self.touch_geometry_except(&kept);
         true
     }

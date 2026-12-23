@@ -184,7 +184,7 @@ pub(crate) fn delete_picked_rows(app: &mut RustGisApp, id: u32) {
 /// Why the selected rows of `layer`'s table can't be deleted now, for the toolbar's Delete and the
 /// Delete key.
 pub(crate) fn layer_delete_refusal(app: &RustGisApp, layer: u32) -> Option<&'static str> {
-    let l = app.session.map().layer(layer)?;
+    let Some(l) = app.session.map().layer(layer) else { return Some("nothing is selected") };
     if l.selection.is_empty() { Some("nothing is selected") } else { row_delete_refusal(app, l) }
 }
 
@@ -2831,23 +2831,30 @@ mod tests {
         assert!(row_delete_refusal(&app, layer).is_some(), "regular layer still needs editing");
     }
 
-    /// If table Delete fails after narrowing the selection (for example when `edit.delete` is
-    /// refused), the prior selections in other layers and the Undo/Redo stacks are preserved.
+    /// If table Delete is refused before deleting, other layers' selections, Undo/Redo history,
+    /// and the session state (journal chain) stay untouched.
     #[test]
     fn failed_table_delete_restores_other_layers_selection() {
         let (mut app, id) = places();
         let other = show_many(&mut app);
+        // Turn editing off first, then build selections plus a real Redo step before calling Delete.
+        app.run("edit.enable", json!({"on": false})).unwrap();
         app.run("select.rows", json!({"layer": id, "rows": [0], "mode": "new"})).unwrap();
         app.run("select.rows", json!({"layer": other, "rows": [0, 1], "mode": "add"})).unwrap();
-        // Turn editing off so select.rows still runs inside select_acted, then edit.delete fails.
-        app.run("edit.enable", json!({"on": false})).unwrap();
+        app.run("select.rows", json!({"layer": id, "rows": [1], "mode": "add"})).unwrap();
+        app.run("edit.undo", Value::Null).unwrap();
+        assert!(app.session.can_redo(), "precondition: Redo has a step");
+        let state_before = app.session.state();
         let depth_before = app.session.undo_depth();
+        let mark = app.session.notice_mark();
         delete_layer_rows(&mut app, id);
         assert_eq!(app.session.map().layer(id).unwrap().dataset.features.len(), 4, "no row deleted");
-        assert_eq!(app.session.map().layer(id).unwrap().selection, [0], "table layer selection restored");
-        assert_eq!(app.session.map().layer(other).unwrap().selection, [0, 1], "other layer selection restored");
+        assert_eq!(app.session.map().layer(id).unwrap().selection, [0], "table layer selection preserved");
+        assert_eq!(app.session.map().layer(other).unwrap().selection, [0, 1], "other layer selection preserved");
+        assert_eq!(app.session.state(), state_before, "session state unchanged for the journal");
         assert_eq!(app.session.undo_depth(), depth_before, "no stray Select Rows undo step");
-        assert!(!app.session.can_redo(), "rolled-back Select Rows is not pushed to Redo");
+        assert!(app.session.can_redo(), "existing Redo step preserved");
+        assert!(app.session.notices_since(mark).iter().any(|n| n.error), "refusal notice shown");
     }
 
     /// An app whose table shows "Places", with fields Name, Note and Rank and editing on: four
