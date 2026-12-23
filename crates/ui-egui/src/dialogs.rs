@@ -3666,12 +3666,15 @@ pub(crate) fn field_chips_with(
 }
 
 fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> bool {
-    // Renamed while the dialog is open on it: the same layer, under its new name.
-    if app.dialogs.keeps_layer()
+    // The layer it was opened on may be renamed while it is open: the same layer, under its new name.
+    let kept = app.dialogs.keeps_layer();
+    if app.dialogs.field_layer.is_some()
         && let Some(l) = app.dialogs.field_target(&app.session)
     {
-        app.dialogs.layer.clone_from(&l.name);
         app.dialogs.field_layer_name.clone_from(&l.name);
+        if kept {
+            app.dialogs.layer.clone_from(&l.name);
+        }
     }
     let layers: Vec<String> = app.session.map().layers.iter().map(|l| l.name.clone()).collect();
     egui::Grid::new("sba").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
@@ -4630,6 +4633,20 @@ mod tests {
         h.get_by_role_and_label(Role::Button, "Apply").click();
         h.run_steps(2);
         assert_eq!([below, above].map(|id| selected(&h, id)), [vec![], vec![2]]);
+        // Also when it was renamed while another layer was chosen.
+        let lakes = add(h.state_mut(), "Lakes", "depth");
+        h.state_mut().run("ui.dialog", json!({"name": "selectByAttributes", "layer": lakes})).unwrap();
+        h.state_mut().dialogs.layer = "Places".into();
+        h.run_steps(2);
+        h.state_mut().run("layer.rename", json!({"layer": lakes, "name": "Ponds"})).unwrap();
+        h.state_mut().run("layer.rename", json!({"layer": below, "name": "Lakes"})).unwrap();
+        h.run_steps(2);
+        h.state_mut().dialogs.layer = "Lakes".into();
+        h.state_mut().dialogs.text = "pop = 1".into();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Apply").click();
+        h.run_steps(2);
+        assert_eq!([below, above, lakes].map(|id| selected(&h, id)), [vec![0], vec![], vec![]]);
     }
 
     /// An edit to the layer, another clause or another layer is counted again; none is answered
