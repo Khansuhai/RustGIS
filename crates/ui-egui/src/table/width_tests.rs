@@ -140,6 +140,7 @@ fn only_a_width_that_was_changed_is_kept() {
     assert_eq!(kept(&h), [("Name".to_string(), 200)]);
     drag_column(&mut h, "Name", 200.0, 120.0);
     assert_eq!(widths(&h, &["Feature ID", "Name", "Catchment"]), [90, 120], "the starting width again");
+    assert!(kept(&h).is_empty(), "so nothing is kept: {:?}", kept(&h));
 }
 
 /// A field deleted and added again is another column, at the starting width, as it starts visible.
