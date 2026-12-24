@@ -2792,13 +2792,15 @@ mod tests {
         assert!(h.get_by_label("Delete selected rows").accesskit_node().is_disabled(), "editing is off");
     }
 
-    /// Add Field and Calculate Field, opened from the table's toolbar, open with the cursor in their
-    /// text box, and a refused one gives it back: typing and Delete act on that box, and the row
-    /// selected in the table behind stays (#5544).
+    /// Add Field, Calculate Field and Select By Attributes, opened from the table's toolbar, open with
+    /// the cursor in their text box, and a refused one gives it back: typing and Delete act on that
+    /// box, and the row selected in the table behind stays (#5544, #5618).
     #[test]
-    fn the_field_dialogs_take_what_is_typed_and_delete_from_the_table() {
-        // What is refused: a field name already there, and an expression that doesn't read.
-        for (button, ok, refused) in [("Add field", "Add", "name"), ("Calculate field", "Calculate", "nosuch")] {
+    fn the_dialogs_of_the_toolbar_take_what_is_typed_and_delete_from_the_table() {
+        // What is refused: an expression that doesn't read, and a field name already there.
+        for (button, ok, refused) in
+            [("Select By Attributes", "Apply", "nosuch"), ("Add field", "Add", "name"), ("Calculate field", "Calculate", "nosuch")]
+        {
             let (mut app, id) = places();
             app.session.table_layer = Some(id);
             let mut h = window(app);
@@ -2806,7 +2808,8 @@ mod tests {
             let typed = |h: &Window| if ok == "Add" { h.state().dialogs.a.clone() } else { h.state().dialogs.text.clone() };
             h.get_by_label("Alpha").click();
             h.run_steps(3);
-            h.get_by_label(button).click();
+            // The ribbon, drawn before the table, has a Select By Attributes too.
+            h.get_all_by_label(button).last().unwrap().click();
             h.run_steps(3);
             h.event(egui::Event::Text("area".into()));
             h.run_steps(2);
@@ -2820,12 +2823,15 @@ mod tests {
             h.run_steps(2);
             h.event(egui::Event::Text(refused.into()));
             h.run_steps(2);
+            // Select By Attributes' Selection Type, picked meanwhile.
+            h.state_mut().dialogs.mode = "add";
             h.get_by_role_and_label(egui::accesskit::Role::Button, ok).click();
             h.run_steps(3);
             assert!(h.state().dialogs.error.is_some(), "{button}: refused");
             key(&mut h, egui::Key::Home);
             key(&mut h, egui::Key::Delete);
             assert_eq!((typed(&h).as_str(), left(&h)), (&refused[1..], 4), "{button}: Delete once refused");
+            assert_eq!(h.state().dialogs.mode, "add", "{button}: the Selection Type stays");
         }
     }
 
