@@ -114,8 +114,8 @@ pub struct Dialogs {
     /// Add From Database: load the PostgreSQL table whole, to be edited and saved back.
     pub edit: bool,
     pub mode: &'static str,
-    /// The box a dialog opens in ([`focus_name_box`]), which a refused name gives the focus back.
-    pub(crate) name_box: Option<egui::Id>,
+    /// The box a dialog opens in ([`focus_dialog_box`]), which a refused name gives the focus back.
+    pub(crate) dialog_box: Option<egui::Id>,
     /// Export Features' GeoPackage destination: one of [`GPKG_MODES`]' codes (empty: a new file).
     pub gpkg_mode: &'static str,
     /// Export Features' GeoParquet version: one of [`GEOPARQUET_VERSIONS`]' codes (empty: 1.1).
@@ -1101,7 +1101,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 egui::Grid::new("af").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                     let input_label = ui.label(tl!("Field name"));
                     let name = ui.add(egui::TextEdit::singleline(&mut app.dialogs.a).desired_width(220.0)).labelled_by(input_label.id);
-                    focus_name_box(app, ui, name.id);
+                    focus_dialog_box(app, ui, name.id);
                     ui.end_row();
                     let input_label = ui.label(tl!("Data type"));
                     // Each type as the command names it, and as the interface shows it.
@@ -1172,7 +1172,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 }
                 let id = egui::Id::unique("cf_expression");
                 crate::exprcomplete::expr_edit(ui, id, &mut app.dialogs.text, ds, style).labelled_by(input_label.id);
-                focus_name_box(app, ui, id);
+                focus_dialog_box(app, ui, id);
                 // Read once no suggestion is offered: a word still being chosen isn't an error yet.
                 let text = app.dialogs.text.trim();
                 // Once it reads, what it would write in the rows Calculate writes first (#2817): the
@@ -1331,7 +1331,7 @@ fn name_box(app: &mut RustGisApp, ui: &mut egui::Ui, label: &str) {
     let label = ui.label(label);
     let mut edit = egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY).show(ui);
     // A refused name keeps its cursor, to be corrected.
-    if focus_name_box(app, ui, edit.response.id) && app.dialogs.mode == "new" {
+    if focus_dialog_box(app, ui, edit.response.id) && app.dialogs.mode == "new" {
         let end = app.dialogs.text.chars().count();
         edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
         edit.state.store(ui.ctx(), edit.response.id);
@@ -1341,11 +1341,11 @@ fn name_box(app: &mut RustGisApp, ui: &mut egui::Ui, label: &str) {
 
 /// Gives the dialog's box `id` the focus as the dialog opens, and again once what it holds is
 /// refused. True in a frame that asks for it.
-fn focus_name_box(app: &mut RustGisApp, ui: &egui::Ui, id: egui::Id) -> bool {
+fn focus_dialog_box(app: &mut RustGisApp, ui: &egui::Ui, id: egui::Id) -> bool {
     // Command Search opened in the same frame is over the dialog and keeps the focus.
     let ask = app.ui.command_search.is_none();
     let dialogs = &mut app.dialogs;
-    dialogs.name_box = Some(id);
+    dialogs.dialog_box = Some(id);
     if !matches!(dialogs.mode, "new" | "refused") {
         return false;
     }
@@ -3569,8 +3569,8 @@ fn buttons_with_enter(
                 Err(e) => {
                     app.dialogs.error = Some(e);
                     // Enter or the click took the focus: the next key is for the name, not the pane
-                    // behind. `name_box` asks again if a pane drawn later takes it off.
-                    if let Some(name) = app.dialogs.name_box {
+                    // behind. `focus_dialog_box` asks again if a pane drawn later takes it off.
+                    if let Some(name) = app.dialogs.dialog_box {
                         app.dialogs.mode = "refused";
                         ui.memory_mut(|m| m.request_focus(name));
                     }
