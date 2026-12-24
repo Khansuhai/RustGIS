@@ -280,7 +280,15 @@ impl Dialogs {
         };
         let table = s.project.table(id).ok_or("no such table")?;
         let opened = self.opened + 1;
-        *self = Dialogs { open: Some(name), mode: "new", reset_collapse: true, table: Some((s.opened, id)), opened, ..Dialogs::default() };
+        *self = Dialogs {
+            open: Some(name),
+            mode: "new",
+            ask_focus: true,
+            reset_collapse: true,
+            table: Some((s.opened, id)),
+            opened,
+            ..Dialogs::default()
+        };
         match name {
             "addField" => self.b = "Double".into(),
             "exportTable" => {

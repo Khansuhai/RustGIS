@@ -2833,6 +2833,40 @@ mod tests {
             assert_eq!((typed(&h).as_str(), left(&h)), (&refused[1..], 4), "{button}: Delete once refused");
             assert_eq!(h.state().dialogs.mode, "add", "{button}: the Selection Type stays");
         }
+
+        // Add Field and Calculate Field from a standalone table's toolbar go through `open_on_table`.
+        for (button, ok, refused) in [("Add field", "Add", "name"), ("Calculate field", "Calculate", "nosuch")] {
+            let (mut app, _) = places();
+            let added =
+                app.run("layer.addDataText", json!({"fileName": "sites.csv", "text": "Name\nEcho\nFoxtrot\nGolf\nHotel\n"})).unwrap();
+            let table = added["id"].as_u64().and_then(|t| u32::try_from(t).ok()).unwrap();
+            app.session.table_layer = None;
+            app.session.table_standalone = Some(table);
+            let mut h = window(app);
+            let left = |h: &Window| h.state().session.project.table(table).unwrap().dataset.features.len();
+            let typed = |h: &Window| if ok == "Add" { h.state().dialogs.a.clone() } else { h.state().dialogs.text.clone() };
+            h.get_by_label("Echo").click();
+            h.run_steps(3);
+            h.get_all_by_label(button).last().unwrap().click();
+            h.run_steps(3);
+            h.event(egui::Event::Text("area".into()));
+            h.run_steps(2);
+            assert_eq!(typed(&h), "area", "standalone {button}: what is typed first");
+            key(&mut h, egui::Key::Home);
+            key(&mut h, egui::Key::Delete);
+            assert_eq!((typed(&h).as_str(), left(&h)), ("rea", 4), "standalone {button}: Delete");
+
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.run_steps(2);
+            h.event(egui::Event::Text(refused.into()));
+            h.run_steps(2);
+            h.get_by_role_and_label(egui::accesskit::Role::Button, ok).click();
+            h.run_steps(3);
+            assert!(h.state().dialogs.error.is_some(), "standalone {button}: refused");
+            key(&mut h, egui::Key::Home);
+            key(&mut h, egui::Key::Delete);
+            assert_eq!((typed(&h).as_str(), left(&h)), (&refused[1..], 4), "standalone {button}: Delete once refused");
+        }
     }
 
     /// The table's Delete goes by its layer, whichever is picked in Layers (#5405): a layer read in
