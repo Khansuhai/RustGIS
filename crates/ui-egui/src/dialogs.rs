@@ -3676,6 +3676,7 @@ pub(crate) fn field_chips_with(
 }
 
 fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> bool {
+    // Its box follows a new name of the layer; the call after the boxes holds one picked in them.
     app.dialogs.keep_chosen_layer(&app.session);
     let layers: Vec<String> = app.session.map().layers.iter().map(|l| l.name.clone()).collect();
     egui::Grid::new("sba").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
@@ -4644,12 +4645,12 @@ mod tests {
         app.dialogs.text = "pop > 1".into();
         let mut h = app_harness(app);
         h.run_steps(3);
-        assert_eq!(h.state().dialogs.layer, "Towns");
+        assert_eq!(h.state().dialogs.layer, "Towns", "the box has the new name");
         h.get_by_role_and_label(Role::Button, "Apply").click();
         h.run_steps(2);
         let selected = |h: &egui_kittest::Harness<'static, RustGisApp>, id| h.state().session.map().layer(id).unwrap().selection.clone();
         assert_eq!(h.state().dialogs.error, None);
-        assert_eq!([below, above].map(|id| selected(&h, id)), [vec![1, 2], vec![]]);
+        assert_eq!([below, above].map(|id| selected(&h, id)), [vec![1, 2], vec![]], "renamed");
         // The other layer still has the old name: chosen, it is the one.
         h.state_mut().run("ui.dialog", json!({"name": "selectByAttributes", "layer": below})).unwrap();
         h.state_mut().run("layer.rename", json!({"layer": below, "name": "Villages"})).unwrap();
@@ -4659,7 +4660,7 @@ mod tests {
         h.run_steps(3);
         h.get_by_role_and_label(Role::Button, "Apply").click();
         h.run_steps(2);
-        assert_eq!([below, above].map(|id| selected(&h, id)), [vec![], vec![2]]);
+        assert_eq!([below, above].map(|id| selected(&h, id)), [vec![], vec![2]], "the other of the old name chosen");
         // Also when it was renamed while another layer was chosen.
         let lakes = add(h.state_mut(), "Lakes", "depth");
         h.state_mut().run("ui.dialog", json!({"name": "selectByAttributes", "layer": lakes})).unwrap();
@@ -4673,7 +4674,7 @@ mod tests {
         h.run_steps(3);
         h.get_by_role_and_label(Role::Button, "Apply").click();
         h.run_steps(2);
-        assert_eq!([below, above, lakes].map(|id| selected(&h, id)), [vec![0], vec![], vec![]]);
+        assert_eq!([below, above, lakes].map(|id| selected(&h, id)), [vec![0], vec![], vec![]], "renamed with another chosen");
         // Nor does the layer it was opened on take the place of the one chosen by taking its name.
         h.state_mut().run("ui.dialog", json!({"name": "selectByAttributes", "layer": lakes})).unwrap();
         h.state_mut().dialogs.layer = "Places".into();
@@ -4683,7 +4684,7 @@ mod tests {
         h.run_steps(3);
         h.get_by_role_and_label(Role::Button, "Apply").click();
         h.run_steps(2);
-        assert_eq!([below, above, lakes].map(|id| selected(&h, id)), [vec![], vec![1], vec![]]);
+        assert_eq!([below, above, lakes].map(|id| selected(&h, id)), [vec![], vec![1], vec![]], "renamed to the name chosen");
     }
 
     /// An edit to the layer, another clause or another layer is counted again; none is answered
