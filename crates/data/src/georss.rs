@@ -9,7 +9,7 @@
 use roxmltree::{Node, ParsingOptions};
 use rustgis_geom::Coord;
 
-use crate::xml::{LeftOut, count_elements, left_out_list};
+use crate::xml::{LeftOut, Losses, LossesByLayer, count_elements, left_out_list};
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
 /// GeoRSS file types (feeds are often plain `.xml`, which is read when its contents say so).
@@ -248,6 +248,91 @@ fn count_left_out(item: &Node, left_out: &mut LeftOut) {
     );
 }
 
+/// The layers a feed gives, a bit each ([`LossesByLayer`]).
+const POINTS: u8 = 1;
+const LINES: u8 = 2;
+const POLYGONS: u8 = 4;
+
+/// The layer an item whose place can't be read would have been in, by the element [`place`] takes,
+/// or none when that doesn't say.
+fn layer_meant(item: &Node) -> u8 {
+    let place = FIRST_PLACES.into_iter().find_map(|n| item.children().find(|e| e.is_element() && local(e) == n));
+    let Some(place) = place else { return POINTS };
+    match local(&place) {
+        "point" => POINTS,
+        "line" => LINES,
+        "polygon" | "box" => POLYGONS,
+        _ => match place.descendants().map(|d| local(&d)).find(|n| matches!(*n, "Point" | "LineString" | "Polygon" | "Envelope")) {
+            Some("Point") => POINTS,
+            Some("LineString") => LINES,
+            Some(_) => POLYGONS,
+            None => 0,
+        },
+    }
+}
+
+/// What is left out of a feed or of some of its layers.
+#[derive(Default)]
+struct FeedLosses {
+    skipped: usize,
+    /// Items with no place at all.
+    without: usize,
+    excess_points: usize,
+    lost_holes: usize,
+    /// Details of items that are kept, left out because this reader doesn't read them.
+    left_out: LeftOut,
+}
+
+impl Losses for FeedLosses {
+    fn add(&mut self, other: &Self) {
+        self.skipped += other.skipped;
+        self.without += other.without;
+        self.excess_points += other.excess_points;
+        self.lost_holes += other.lost_holes;
+        self.left_out.merge(&other.left_out);
+    }
+}
+
+impl FeedLosses {
+    /// Says each loss, counted, in `report`.
+    fn say(&self, name: &str, report: &mut ReadReport) {
+        report.skipped = self.skipped;
+        if self.excess_points > 0 {
+            let (pairs, verb) = if self.excess_points == 1 { ("pair", "was") } else { ("pairs", "were") };
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedGeometry,
+                format!("{} excess GeoRSS Point coordinate {pairs} {verb} left out", self.excess_points),
+            ));
+        }
+        if self.skipped > 0 {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedFeature,
+                format!("{} items had places that couldn't be read", self.skipped),
+            ));
+        }
+        if self.without > 0 {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedFeature,
+                format!("{} items have no place and were left out", self.without),
+            ));
+        }
+        if self.lost_holes > 0 {
+            let what = if self.lost_holes == 1 {
+                "1 hole in a polygon was unreadable and left out".to_string()
+            } else {
+                format!("{} holes in polygons were unreadable and left out", self.lost_holes)
+            };
+            report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedRing, what));
+        }
+        if !self.left_out.is_empty() {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedElement,
+                format!("{name}: GeoRSS details this reader doesn't keep were left out: {}", left_out_list(&self.left_out)),
+            ));
+        }
+    }
+}
+
 /// Reads a GeoRSS feed into its points, lines and polygons layers (those with items).
 pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>> {
     let name = std::path::Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("feed").to_string();
@@ -264,68 +349,32 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
         Dataset::new(format!("{name} lines"), GeometryType::Polyline, fields()),
         Dataset::new(format!("{name} polygons"), GeometryType::Polygon, fields()),
     ];
-    let mut excess_points = 0usize;
-    let (mut skipped, mut without, mut lost_holes) = (0usize, 0usize, 0usize);
-    // Details of items that are kept, left out because this reader doesn't read them.
-    let mut left_out = LeftOut::new();
+    let mut lost = LossesByLayer::<FeedLosses>::default();
+    let (mut lost_holes, mut excess_points) = (0usize, 0usize);
     for item in root.descendants().filter(|n| n.is_element() && matches!(local(n), "item" | "entry")) {
         match place(&item, &mut lost_holes, &mut excess_points) {
             Ok(Some(g)) => {
-                let i = match g.kind() {
-                    GeometryType::Polyline => 1,
-                    GeometryType::Polygon => 2,
-                    _ => 0,
+                let (i, layer) = match g.kind() {
+                    GeometryType::Polyline => (1, LINES),
+                    GeometryType::Polygon => (2, POLYGONS),
+                    _ => (0, POINTS),
                 };
                 if let Some(ds) = layers.get_mut(i) {
                     ds.push_next(Some(g), attrs(&item));
-                    count_left_out(&item, &mut left_out);
+                    count_left_out(&item, &mut lost.of(layer).left_out);
                 }
             }
-            Ok(None) => without += 1,
-            Err(()) => skipped += 1,
+            Ok(None) => lost.of(0).without += 1,
+            Err(()) => lost.of(layer_meant(&item)).skipped += 1,
         }
     }
-    let mut report = ReadReport { skipped, ..ReadReport::default() };
-    if excess_points > 0 {
-        let (pairs, verb) = if excess_points == 1 { ("pair", "was") } else { ("pairs", "were") };
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedGeometry,
-            format!("{excess_points} excess GeoRSS Point coordinate {pairs} {verb} left out"),
-        ));
-    }
-    if skipped > 0 {
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedFeature,
-            format!("{skipped} items had places that couldn't be read"),
-        ));
-    }
-    if without > 0 {
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedFeature,
-            format!("{without} items have no place and were left out"),
-        ));
-    }
-    if lost_holes > 0 {
-        let what = if lost_holes == 1 {
-            "1 hole in a polygon was unreadable and left out".to_string()
-        } else {
-            format!("{lost_holes} holes in polygons were unreadable and left out")
-        };
-        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedRing, what));
-    }
-    if !left_out.is_empty() {
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedElement,
-            format!("{name}: GeoRSS details this reader doesn't keep were left out: {}", left_out_list(&left_out)),
-        ));
-    }
-    // What the file as a whole said goes with its first layer only.
-    let out: Vec<(Dataset, ReadReport)> = layers
-        .into_iter()
-        .filter(|d| !d.features.is_empty())
-        .enumerate()
-        .map(|(i, d)| (d, if i == 0 { report.clone() } else { ReadReport::default() }))
-        .collect();
+    lost.of(POINTS).excess_points = excess_points;
+    lost.of(POLYGONS).lost_holes = lost_holes;
+    let given: Vec<u8> =
+        [POINTS, LINES, POLYGONS].into_iter().zip(&layers).filter(|(_, d)| !d.features.is_empty()).map(|(layer, _)| layer).collect();
+    let mut out: Vec<(Dataset, ReadReport)> =
+        layers.into_iter().filter(|d| !d.features.is_empty()).map(|d| (d, ReadReport::default())).collect();
+    lost.say(&given, out.iter_mut().map(|(_, report)| report), |lost, report| lost.say(&name, report));
     if out.is_empty() {
         return Err(DataError::Format(format!("{file_name}: no items with a place")));
     }
@@ -335,6 +384,33 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An item whose place can't be read is said with the layer its place was for, by the element
+    /// that gives it, and with every layer when that says nothing.
+    #[test]
+    fn an_unreadable_place_is_said_with_the_layer_it_was_for() {
+        for (place, points, lines, polygons) in [
+            ("<georss:point>x</georss:point>", 1, 0, 0),
+            ("<geo:lat>1</geo:lat>", 1, 0, 0),
+            ("<georss:line>1 2</georss:line>", 0, 1, 0),
+            ("<georss:polygon>1 2</georss:polygon>", 0, 0, 1),
+            ("<georss:box>1 2</georss:box>", 0, 0, 1),
+            ("<georss:where><gml:Point/></georss:where>", 1, 0, 0),
+            ("<georss:where><gml:LineString/></georss:where>", 0, 1, 0),
+            ("<georss:where><gml:Envelope/></georss:where>", 0, 0, 1),
+            ("<georss:where><gml:Curve/></georss:where>", 1, 1, 1),
+        ] {
+            let xml = format!(
+                r#"<rss xmlns:georss="http://www.georss.org/georss" xmlns:gml="http://www.opengis.net/gml" xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#"><channel>
+<item><georss:point>1 2</georss:point></item><item><georss:line>1 2 3 4</georss:line></item><item><georss:polygon>1 2 3 4 5 6 1 2</georss:polygon></item>
+<item>{place}</item></channel></rss>"#
+            );
+            let layers = read("a.rss", xml.as_bytes()).unwrap();
+            assert_eq!(layers.iter().map(|(_, r)| r.skipped).collect::<Vec<_>>(), [1, 0, 0], "{place}");
+            let alone: Vec<_> = layers.iter().map(|(_, r)| r.alone.as_ref().unwrap().skipped).collect();
+            assert_eq!(alone, [points, lines, polygons], "{place}");
+        }
+    }
 
     #[test]
     fn xml_loss_excess_point_pairs_are_counted() {

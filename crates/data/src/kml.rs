@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use roxmltree::{Node, ParsingOptions};
 use rustgis_geom::Coord;
 
-use crate::xml::{LeftOut, count_elements, left_out_list};
+use crate::xml::{LeftOut, Losses, LossesByLayer, count_elements, left_out_list};
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
 /// Most extended-data columns (distinct names) a document gets.
@@ -110,15 +110,11 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<Layer>> {
         maps: HashMap::new(),
         inline: HashMap::new(),
         dropped_keys: 0,
-        duplicate_entries: 0,
-        duplicate_placemarks: 0,
         rows: Vec::new(),
         keys: Vec::new(),
         declared: Vec::new(),
         string_keys: Default::default(),
-        skipped: 0,
-        geometry_losses: GeometryLosses::default(),
-        left_out: LeftOut::new(),
+        lost: LossesByLayer::default(),
         network_links: 0,
     };
     r.collect_styles(doc.root());
@@ -254,12 +250,8 @@ struct Reader {
     declared: Vec<String>,
     /// Extended data entries past the column cap.
     dropped_keys: usize,
-    duplicate_entries: usize,
-    duplicate_placemarks: usize,
-    skipped: usize,
-    geometry_losses: GeometryLosses,
-    /// Details of the placemarks kept that aren't read.
-    left_out: LeftOut,
+    /// What was lost, by the layers ([`KINDS`]) it was lost to.
+    lost: LossesByLayer<KmlLosses>,
     /// Links to other KML files, which aren't opened.
     network_links: usize,
 }
@@ -468,6 +460,30 @@ impl GeometryLosses {
     }
 }
 
+/// The bits of a KML's points, lines and polygons layers ([`LossesByLayer`]).
+const KINDS: [u8; 3] = [1, 2, 4];
+
+/// What is left out of the placemarks of a KML or of some of its layers.
+#[derive(Default)]
+struct KmlLosses {
+    skipped: usize,
+    duplicate_entries: usize,
+    duplicate_placemarks: usize,
+    geometry: GeometryLosses,
+    /// Details of the placemarks kept that aren't read.
+    left_out: LeftOut,
+}
+
+impl Losses for KmlLosses {
+    fn add(&mut self, other: &Self) {
+        self.skipped += other.skipped;
+        self.duplicate_entries += other.duplicate_entries;
+        self.duplicate_placemarks += other.duplicate_placemarks;
+        self.geometry.add(&other.geometry);
+        self.left_out.merge(&other.left_out);
+    }
+}
+
 /// The parts of a geometry element: (points, lines, polygons), MultiGeometry flattened.
 #[derive(Default)]
 struct Parts {
@@ -476,7 +492,10 @@ struct Parts {
     polygons: Vec<Vec<Vec<Coord>>>,
     /// An altitude other than 0 was dropped from the points, lines or polygons.
     zm: [Cell<bool>; 3],
-    losses: GeometryLosses,
+    /// What is left out of the points, lines and polygons.
+    losses: [GeometryLosses; 3],
+    /// The layers ([`KINDS`]) its geometry elements are for, whether or not they can be read.
+    meant: u8,
     /// Details of the tracks kept that aren't read.
     left_out: LeftOut,
 }
@@ -487,19 +506,21 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
+    let [points, lines, polygons] = &mut out.losses;
     match local(n) {
         // Altitudes count only for the parts kept.
         "Point" => {
+            out.meant |= KINDS[0];
             // Keep the first usable tuple and its altitude; count each tuple discarded.
             let mut first = None;
             if let Some(c) = child_text(n, "coordinates") {
                 for t in c.split_whitespace() {
                     let alt = Cell::new(false);
-                    if let Some(p) = coords(t, &alt, &out.losses.unreadable).into_iter().next() {
+                    if let Some(p) = coords(t, &alt, &points.unreadable).into_iter().next() {
                         if first.is_none() {
                             first = Some((p, alt.get()));
                         } else {
-                            out.losses.excess_points += 1;
+                            points.excess_points += 1;
                         }
                     }
                 }
@@ -510,21 +531,23 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
             }
         }
         "LineString" | "LinearRing" => {
+            out.meant |= KINDS[1];
             let alt = Cell::new(false);
             let text = child_text(n, "coordinates");
-            let c = text.as_deref().map(|c| coords(c, &alt, &out.losses.unreadable)).unwrap_or_default();
+            let c = text.as_deref().map(|c| coords(c, &alt, &lines.unreadable)).unwrap_or_default();
             if c.len() >= 2 {
                 out.zm[1].set(out.zm[1].get() || alt.get());
                 out.lines.push(c);
             } else if text.is_some() {
-                out.losses.short_lines += 1;
+                lines.short_lines += 1;
             }
         }
         "Polygon" => {
+            out.meant |= KINDS[2];
             let ring = |b: Node| {
                 let text = child(&b, "LinearRing").and_then(|r| child_text(&r, "coordinates"))?;
                 let alt = Cell::new(false);
-                Some((coords(&text, &alt, &out.losses.unreadable), alt.get()))
+                Some((coords(&text, &alt, &polygons.unreadable), alt.get()))
             };
             let outer = child(n, "outerBoundaryIs").and_then(ring);
             let mut has_coordinates = outer.is_some();
@@ -535,7 +558,7 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
                 if let Some((r, a)) = ring(inner) {
                     has_coordinates = true;
                     if r.len() < 3 {
-                        out.losses.holes += 1;
+                        polygons.holes += 1;
                     } else if let Some((rings, alt)) = &mut kept {
                         *alt |= a;
                         rings.push(r);
@@ -546,11 +569,12 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
                 out.zm[2].set(out.zm[2].get() || alt);
                 out.polygons.push(rings);
             } else if has_coordinates {
-                out.losses.polygons += 1;
+                polygons.polygons += 1;
             }
         }
         // A track: gx:coord elements of "lon lat alt".
         "Track" => {
+            out.meant |= KINDS[1];
             let mut alt = false;
             let mut has_coordinates = false;
             let mut c = Vec::new();
@@ -574,7 +598,7 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
                 if let Some(p) = parsed {
                     c.push(p);
                 } else {
-                    out.losses.unreadable.set(out.losses.unreadable.get() + 1);
+                    lines.unreadable.set(lines.unreadable.get() + 1);
                 }
             }
             if c.len() >= 2 {
@@ -582,7 +606,7 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
                 out.lines.push(c);
                 count_elements(n, "track", |c| TRACK_DETAILS.contains(&local(c)) && holds_something(c), &mut out.left_out);
             } else if has_coordinates {
-                out.losses.short_lines += 1;
+                lines.short_lines += 1;
             }
         }
         "MultiGeometry" | "MultiTrack" => {
@@ -770,9 +794,9 @@ impl Reader {
         let description = child(pm, "description").map(|n| raw_text_of(&n));
         // A placemark mixing kinds (a MultiGeometry of a point and a line) gives one feature per
         // kind, each in its layer.
-        let mut any = false;
-        let mut push = |geometry: Geometry, zm: &Cell<bool>, rows: &mut Vec<Row>, typed: &mut HashSet<String>| {
-            any = true;
+        let mut kept = 0u8;
+        let mut push = |geometry: Geometry, kind: u8, zm: &Cell<bool>, rows: &mut Vec<Row>, typed: &mut HashSet<String>| {
+            kept |= kind;
             // Only retained rows affect inference, and each geometry layer is typed separately.
             // The temporary indices avoid another string copy for each placemark's annotation.
             for index in &string_indices {
@@ -795,25 +819,29 @@ impl Reader {
         };
         match parts.points.as_slice() {
             [] => {}
-            [p] => push(Geometry::Point(*p), &parts.zm[0], &mut self.rows, &mut self.string_keys[0]),
-            _ => push(Geometry::MultiPoint(parts.points), &parts.zm[0], &mut self.rows, &mut self.string_keys[0]),
+            [p] => push(Geometry::Point(*p), KINDS[0], &parts.zm[0], &mut self.rows, &mut self.string_keys[0]),
+            _ => push(Geometry::MultiPoint(parts.points), KINDS[0], &parts.zm[0], &mut self.rows, &mut self.string_keys[0]),
         }
         if !parts.lines.is_empty() {
-            push(Geometry::Line(parts.lines), &parts.zm[1], &mut self.rows, &mut self.string_keys[1]);
+            push(Geometry::Line(parts.lines), KINDS[1], &parts.zm[1], &mut self.rows, &mut self.string_keys[1]);
         }
         if !parts.polygons.is_empty() {
-            push(Geometry::Polygon(parts.polygons), &parts.zm[2], &mut self.rows, &mut self.string_keys[2]);
+            push(Geometry::Polygon(parts.polygons), KINDS[2], &parts.zm[2], &mut self.rows, &mut self.string_keys[2]);
         }
-        if any {
-            self.geometry_losses.add(&losses);
-            count_elements(pm, "placemark", |c| PLACEMARK_DETAILS.contains(&local(c)) && holds_something(c), &mut self.left_out);
-            self.left_out.merge(parts.left_out);
+        if kept == 0 {
+            self.lost.of(parts.meant).skipped += 1;
+            return;
         }
-        if !any {
-            self.skipped += 1;
-        } else if duplicates > 0 {
-            self.duplicate_entries += duplicates;
-            self.duplicate_placemarks += 1;
+        for (kind, lost) in KINDS.into_iter().zip(&losses) {
+            self.lost.of(kind).geometry.add(lost);
+        }
+        // A detail of a track is the lines layer's, one of the placemark every layer's it is in.
+        self.lost.of(KINDS[1]).left_out.merge(&parts.left_out);
+        let lost = self.lost.of(kept);
+        count_elements(pm, "placemark", |c| PLACEMARK_DETAILS.contains(&local(c)) && holds_something(c), &mut lost.left_out);
+        if duplicates > 0 {
+            lost.duplicate_entries += duplicates;
+            lost.duplicate_placemarks += 1;
         }
     }
 
@@ -875,7 +903,8 @@ impl Reader {
         }
         fields.extend(keys.iter().map(|(_, c)| Field::new(c.clone(), FieldType::Text)));
         let mut out = Vec::new();
-        for (i, (kind, label)) in present.iter().enumerate() {
+        let mut zm = Vec::new();
+        for (kind, label) in &present {
             let title = if present.len() == 1 { name.to_string() } else { format!("{name} {label}") };
             let mut ds = Dataset::new(title, *kind, fields.clone());
             let mut used: Vec<String> = Vec::new();
@@ -912,78 +941,83 @@ impl Reader {
             crate::io::type_text_columns_keeping(&mut ds, |column, _| {
                 column < fixed_fields || keys.get(column - fixed_fields).is_some_and(|(key, _)| string_keys.contains(key))
             });
-            let mut report = ReadReport::default();
-            // The notes go with the first layer only.
-            if i == 0 {
-                self.geometry_losses.report(name, &mut report);
-                if !self.left_out.is_empty() {
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedElement,
-                        format!("{name}: KML details this reader doesn't keep were left out: {}", left_out_list(&self.left_out)),
-                    ));
-                }
-                if self.network_links > 0 {
-                    let what = if self.network_links == 1 {
-                        "link to another KML file (NetworkLink) was left out; the file it names"
-                    } else {
-                        "links to other KML files (NetworkLink) were left out; the files they name"
-                    };
-                    let verb = if self.network_links == 1 { "isn't" } else { "aren't" };
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedElement,
-                        format!("{name}: {} {what} {verb} read", self.network_links),
-                    ));
-                }
-                report.skipped = self.skipped;
-                if self.skipped > 0 {
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedFeature,
-                        format!("{name}: {} placemarks without a geometry RustGIS draws were skipped", self.skipped),
-                    ));
-                }
-                if self.duplicate_entries > 0 {
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedValue,
-                        format!(
-                            "{name}: {} repeated ExtendedData entries in {} placemarks were left out",
-                            self.duplicate_entries, self.duplicate_placemarks
-                        ),
-                    ));
-                }
-                if self.dropped_keys > 0 {
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedOverLimit,
-                        format!("{name}: extended data past {MAX_KEYS} distinct names was left out"),
-                    ));
-                }
-                if !renamed.is_empty() {
-                    let listed: Vec<String> = renamed
-                        .iter()
-                        .take(5)
-                        .map(|(k, c)| format!("'{}' → '{}'", crate::io::dbf_notice_name(k), crate::io::dbf_notice_name(c)))
-                        .collect();
-                    let more = if renamed.len() > 5 { format!(" and {} more", renamed.len() - 5) } else { String::new() };
-                    let count = if renamed.len() == 1 {
-                        "1 extended data name was".to_string()
-                    } else {
-                        format!("{} extended data names were", renamed.len())
-                    };
-                    let columns = if has_ids { "name, description, folder, style and id" } else { "name, description, folder and style" };
-                    report.messages.push(format!(
-                        "{name}: {count} renamed, as RustGIS gives every placemark a {columns} column: {}{more}",
-                        listed.join(", ")
-                    ));
-                }
-            }
-            if zm_rows > 0 {
+            zm.push((zm_rows > 0).then(|| {
                 ds.zm_dropped = true;
+                let text = format!("{}: {}", ds.name, crate::zm_note(Some(zm_rows as u64)));
+                crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, text)
+            }));
+            let styles = used.into_iter().filter_map(|id| self.styles.get(&id).map(|s| (id, *s))).collect();
+            out.push(Layer { dataset: ds, report: ReadReport::default(), styles });
+        }
+        // What the document lost, then each layer's own heights.
+        let say = |lost: &KmlLosses, report: &mut ReadReport| {
+            lost.geometry.report(name, report);
+            if !lost.left_out.is_empty() {
                 report.messages.push(crate::loss::Note::loss(
-                    crate::loss::LossCode::DroppedZm,
-                    format!("{}: {}", ds.name, crate::zm_note(Some(zm_rows as u64))),
+                    crate::loss::LossCode::DroppedElement,
+                    format!("{name}: KML details this reader doesn't keep were left out: {}", left_out_list(&lost.left_out)),
                 ));
             }
-            let styles = used.into_iter().filter_map(|id| self.styles.get(&id).map(|s| (id, *s))).collect();
-            out.push(Layer { dataset: ds, report, styles });
+            if self.network_links > 0 {
+                let what = if self.network_links == 1 {
+                    "link to another KML file (NetworkLink) was left out; the file it names"
+                } else {
+                    "links to other KML files (NetworkLink) were left out; the files they name"
+                };
+                let verb = if self.network_links == 1 { "isn't" } else { "aren't" };
+                report.messages.push(crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedElement,
+                    format!("{name}: {} {what} {verb} read", self.network_links),
+                ));
+            }
+            report.skipped = lost.skipped;
+            if lost.skipped > 0 {
+                report.messages.push(crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedFeature,
+                    format!("{name}: {} placemarks without a geometry RustGIS draws were skipped", lost.skipped),
+                ));
+            }
+            if lost.duplicate_entries > 0 {
+                report.messages.push(crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedValue,
+                    format!(
+                        "{name}: {} repeated ExtendedData entries in {} placemarks were left out",
+                        lost.duplicate_entries, lost.duplicate_placemarks
+                    ),
+                ));
+            }
+            if self.dropped_keys > 0 {
+                report.messages.push(crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedOverLimit,
+                    format!("{name}: extended data past {MAX_KEYS} distinct names was left out"),
+                ));
+            }
+            if !renamed.is_empty() {
+                let listed: Vec<String> = renamed
+                    .iter()
+                    .take(5)
+                    .map(|(k, c)| format!("'{}' → '{}'", crate::io::dbf_notice_name(k), crate::io::dbf_notice_name(c)))
+                    .collect();
+                let more = if renamed.len() > 5 { format!(" and {} more", renamed.len() - 5) } else { String::new() };
+                let count = if renamed.len() == 1 {
+                    "1 extended data name was".to_string()
+                } else {
+                    format!("{} extended data names were", renamed.len())
+                };
+                let columns = if has_ids { "name, description, folder, style and id" } else { "name, description, folder and style" };
+                report.messages.push(format!(
+                    "{name}: {count} renamed, as RustGIS gives every placemark a {columns} column: {}{more}",
+                    listed.join(", ")
+                ));
+            }
+        };
+        let given: Vec<u8> = KINDS.into_iter().zip(&kinds).filter(|(_, kind)| present.contains(kind)).map(|(bit, _)| bit).collect();
+        self.lost.say(&given, out.iter_mut().map(|l| &mut l.report), say);
+        for (layer, note) in out.iter_mut().zip(zm) {
+            let alone = layer.report.alone.as_deref_mut().map(|alone| &mut alone.messages);
+            for messages in std::iter::once(&mut layer.report.messages).chain(alone) {
+                messages.extend(note.clone());
+            }
         }
         out
     }
@@ -1066,6 +1100,31 @@ mod tests {
                 Some(Geometry::Line(vec![vec![Coord::new(200.0, 100.0), Coord::new(201.0, 101.0)]]))
             );
         }
+    }
+
+    /// What is lost to a placemark in two layers is said once for the file, and by each layer taken
+    /// alone; a layer's heights stay its own, and a file of one layer has nothing to tell apart.
+    #[test]
+    fn each_layer_alone_says_its_own_losses() {
+        let mixed = r#"<kml><Placemark><ExtendedData><Data name="a"><value>1</value></Data><Data name="a"><value>2</value></Data></ExtendedData>
+<MultiGeometry><Point><coordinates>1,2</coordinates></Point><LineString><coordinates>0,0,5 1,1,5</coordinates></LineString></MultiGeometry></Placemark>
+<Placemark><LineString><coordinates/></LineString></Placemark><Placemark/></kml>"#;
+        let repeated = "a: 1 repeated ExtendedData entries in 1 placemarks were left out";
+        let skipped = |n: usize| format!("a: {n} placemarks without a geometry RustGIS draws were skipped");
+        let heights = "a lines: 1 feature had Z or M values (heights or measures), which were dropped: RustGIS keeps x and y only, so exports won't have them";
+        let said = |r: &ReadReport| r.messages.texts().map(str::to_string).collect::<Vec<_>>();
+        let layers = read("a.kml", mixed.as_bytes()).unwrap();
+        let [points, lines] = layers.as_slice() else { panic!("{} layers", layers.len()) };
+        assert_eq!((said(&points.report), points.report.skipped), (vec![skipped(2), repeated.into()], 2));
+        assert_eq!(said(&lines.report), [heights]);
+        // The line without coordinates isn't the points layer's; the placemark with nothing is anyone's.
+        let alone = points.report.alone.as_deref().unwrap();
+        assert_eq!((said(alone), alone.skipped), (vec![skipped(1), repeated.into()], 1));
+        let alone = lines.report.alone.as_deref().unwrap();
+        assert_eq!((said(alone), alone.skipped), (vec![skipped(2), repeated.into(), heights.into()], 2));
+
+        let one = read("a.kml", b"<kml><Placemark><Point><coordinates>1,2 3,4</coordinates></Point></Placemark></kml>").unwrap();
+        assert!(one.len() == 1 && one[0].report.alone.is_none());
     }
 
     /// A placemark left out whole is said once, as one: the parts of it that couldn't be read

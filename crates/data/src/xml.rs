@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
+use crate::ReadReport;
+
 /// How deep elements may nest. Real files stay far below it (KML folders, GML geometry and WMS
 /// layer trees are a few dozen deep at most).
 pub const MAX_DEPTH: usize = 256;
@@ -375,10 +377,6 @@ pub(crate) struct LeftOut {
 }
 
 impl LeftOut {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.tracked == 0 && !self.overflowed
     }
@@ -399,10 +397,10 @@ impl LeftOut {
         }
     }
 
-    pub(crate) fn merge(&mut self, other: Self) {
-        for (place, by_name) in other.counts {
-            for (name, count) in by_name {
-                self.add(place, &name, count);
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for (place, by_name) in &other.counts {
+            for (name, &count) in by_name {
+                self.add(place, name, count);
             }
         }
         self.overflowed |= other.overflowed;
@@ -416,6 +414,49 @@ impl LeftOut {
     #[cfg(test)]
     pub(crate) fn overflowed(&self) -> bool {
         self.overflowed
+    }
+}
+
+/// What a reader of several layers lost, by the layers each loss happened in: a bit for each layer,
+/// or none for a loss no layer can be named for. `L` counts the losses of one kind of file.
+#[derive(Default)]
+pub(crate) struct LossesByLayer<L>(BTreeMap<u8, L>);
+
+/// Counts of losses that can be added up.
+pub(crate) trait Losses: Default {
+    fn add(&mut self, other: &Self);
+}
+
+impl<L: Losses> LossesByLayer<L> {
+    /// The counts of what is lost to each of `layers`.
+    pub(crate) fn of(&mut self, layers: u8) -> &mut L {
+        self.0.entry(layers).or_default()
+    }
+
+    /// Says, with `say`, everything the file lost in the first of `reports`, and in each one's
+    /// [`ReadReport::alone`] what is said of its layer without the others: its own losses, and those
+    /// of no layer the file gives, which no layer would say otherwise. `given` has the layers'
+    /// bits, in the order of their reports.
+    pub(crate) fn say<'a>(&self, given: &[u8], reports: impl Iterator<Item = &'a mut ReadReport>, say: impl Fn(&L, &mut ReadReport)) {
+        let any = given.iter().fold(0, |any, layer| any | layer);
+        for (i, (&layer, report)) in given.iter().zip(reports).enumerate() {
+            if given.len() > 1 {
+                let mut alone = report.clone();
+                say(&self.sum(|layers| layers & layer != 0 || layers & any == 0), &mut alone);
+                report.alone = Some(Box::new(alone));
+            }
+            if i == 0 {
+                say(&self.sum(|_| true), report);
+            }
+        }
+    }
+
+    fn sum(&self, counted: impl Fn(u8) -> bool) -> L {
+        let mut sum = L::default();
+        for (_, losses) in self.0.iter().filter(|(layers, _)| counted(**layers)) {
+            sum.add(losses);
+        }
+        sum
     }
 }
 
@@ -675,7 +716,7 @@ mod tests {
         let extra: String = (0..total).map(|i| format!("<t{i:04}/>")).collect();
         let xml = format!("<r>{extra}</r>");
         let doc = parse(&xml, ParsingOptions::default()).unwrap();
-        let mut left_out = LeftOut::new();
+        let mut left_out = LeftOut::default();
         count_elements(&doc.root_element(), "waypoint", |_| true, &mut left_out);
 
         assert_eq!(left_out.tracked_kinds(), MAX_LEFT_OUT_KINDS);
@@ -703,10 +744,10 @@ mod tests {
         assert!(left_out_list(&left_out).ends_with(&expected_tail));
 
         // Merging another LeftOut respects the cap and propagates overflow.
-        let mut other = LeftOut::new();
+        let mut other = LeftOut::default();
         other.add("route", "brand_new_a", 2);
         other.add("route", "brand_new_b", 1);
-        left_out.merge(other);
+        left_out.merge(&other);
         assert_eq!(left_out.tracked_kinds(), MAX_LEFT_OUT_KINDS);
         assert!(left_out.overflowed());
         assert!(left_out_list(&left_out).ends_with(&expected_tail));
