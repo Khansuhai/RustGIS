@@ -1444,7 +1444,8 @@ fn selection_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     let name = row_name(ui, crate::i18n::shaped(&l.name), regular(12.5), ui.available_width() - 48.0 - 8.0 - counted);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), name.row_h), Sense::click());
     let cy = r.min.y + 13.0;
-    if app.ui.layer_picked.contains(&l.id) {
+    let picked = app.ui.layer_picked.contains(&l.id);
+    if picked {
         ui.painter().rect_filled(r.shrink2(vec2(4.0, 1.0)), CornerRadius::same(5), t.selection);
     } else if resp.hovered() {
         ui.painter().rect_filled(r.shrink2(vec2(4.0, 1.0)), CornerRadius::same(5), t.hover);
@@ -1471,8 +1472,9 @@ fn selection_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
         if clear.on_hover_text(tl!("Clear selection")).clicked() {
             let _ = app.run("select.rows", json!({"layer": l.id, "rows": []}));
         }
-        let g = ui.painter().layout_no_wrap(count.to_string(), regular(12.0), t.text_dim);
-        ui.painter().galley(pos2(cr.min.x - 4.0 - g.size().x, cy - g.size().y / 2.0), g, t.text_dim);
+        let ink = t.row_dim(picked);
+        let g = ui.painter().layout_no_wrap(count.to_string(), regular(12.0), ink);
+        ui.painter().galley(pos2(cr.min.x - 4.0 - g.size().x, cy - g.size().y / 2.0), g, ink);
     }
     let elided = name.elided;
     name.paint(ui, r, r.min.x + 48.0, color);
@@ -2577,7 +2579,7 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
             None => l.renderer.field().unwrap_or("").to_string(),
         };
         // At most 40 classes, then the size rows the legend ends with.
-        let sizes = l.with_size_legend(Vec::new()).len().min(vector_legend.len());
+        let sizes = vector_legend.iter().rev().take_while(|e| e.sized).count();
         // A single symbol's line widths by a field (#3684) have no classed field: their rows name
         // it, so no empty heading. Any other layer keeps its heading line.
         if !field.is_empty() || sizes == 0 {
@@ -5689,6 +5691,14 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         app.ui.symbology_pending = Some(crate::PendingUniqueSymbology::new(&app.session, &l, field.name.clone()));
                         clear_pending_symbology(ui.ctx());
                     }
+                    continue;
+                }
+                // Back to the type the layer already has (any kind, not only Graduated): drop the
+                // unapplied Unique Values choice and any failed-switch retry without re-running
+                // layer.symbology.
+                if app.ui.symbology_pending.is_some() && cur_kind == *label {
+                    app.ui.symbology_pending = None;
+                    clear_pending_symbology(ui.ctx());
                     continue;
                 }
                 match app.run("layer.symbology", json!({"type": code})) {
@@ -11273,6 +11283,27 @@ pub(crate) mod tests {
         assert!(!app.gp.values.contains_key("grid"));
     }
 
+    /// #5529: the grey count on the highlighted row is hard to read on the selection's bar.
+    #[test]
+    fn a_highlighted_layers_selected_count_is_in_the_normal_colour() {
+        for t in [Tokens::light(), Tokens::dark()] {
+            let mut app = RustGisApp::with_sample();
+            app.ui.layers_view = LayersView::Selection;
+            app.run("select.rows", json!({"layer": "Countries", "rows": [0], "mode": "new"})).unwrap();
+            app.run("select.rows", json!({"layer": "Cities", "rows": [0, 1], "mode": "add"})).unwrap();
+            app.run("layer.select", json!({"layer": "Countries"})).unwrap();
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(vec2(300.0, 700.0))
+                .with_context_setup(|ctx| crate::theme::install_fonts(ctx, &[], None))
+                .build_ui_state(move |ui, app: &mut RustGisApp| contents(app, ui, &t), app);
+            h.run_steps(3);
+            let inks = crate::widgets::text_inks(h.output(), egui::Rect::EVERYTHING);
+            let count = |n: &str| inks.iter().filter(|(s, _)| s == n).map(|(_, ink)| *ink).collect::<Vec<_>>();
+            assert_eq!(count("2"), [t.text_dim], "not highlighted, dark: {}", t.dark);
+            assert_eq!(count("1"), [t.text], "highlighted, dark: {}", t.dark);
+        }
+    }
+
     /// Two rows of the stroke editor committed in one frame both keep theirs: each change is the
     /// fields it changed from the frame's stroke, laid over what was sent before it.
     #[test]
@@ -12759,6 +12790,44 @@ pub(crate) mod tests {
         aggregation_bins_show_colour_bar("square", false);
     }
 
+    /// Proportional Symbols' rows in the Layers pane are drawn at one scale, so their circles
+    /// compare as the map's do (#5381), not each held to 14 points.
+    #[test]
+    fn proportional_symbols_rows_compare_in_the_layers_pane() {
+        use egui_kittest::kittest::Queryable;
+        let app = RustGisApp::with_sample();
+        let l = app.session.map().layer_by_name("Cities").unwrap();
+        assert!(matches!(l.renderer, Renderer::Proportional { .. }));
+        let rows: Vec<(String, f32)> = l.renderer.legend().into_iter().map(|e| (e.label, e.symbol.size)).collect();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(300.0, 700.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                contents(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let across = |label: &str| {
+            let row = h.get_by_label(label).rect();
+            let circle = h.output().shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Circle(dot) if row.contains(dot.center) => Some(2.0 * dot.radius),
+                _ => None,
+            });
+            circle.unwrap_or_else(|| panic!("no circle in the row {label}"))
+        };
+        let drawn: Vec<f32> = rows.iter().map(|(label, _)| across(label)).collect();
+        assert_eq!(drawn.len(), 3, "the smallest, middle and largest value");
+        assert!(drawn[2] <= 14.0, "the largest fits its patch: {drawn:?}");
+        for ((_, size), across) in rows.iter().zip(&drawn) {
+            assert!((across / drawn[2] - size / rows[2].1).abs() < 1e-3, "{drawn:?} for sizes {rows:?}");
+        }
+    }
+
     fn layer(app: &RustGisApp, name: &str) -> u32 {
         app.session.map().layer_by_name(name).map(|l| l.id).unwrap_or_default()
     }
@@ -13852,6 +13921,58 @@ pub(crate) mod tests {
         let rows = stacked.with_size_legend(Vec::new());
         let shown = rows.first().map(|e| Stack::of(&stacked, &e.strokes, &e.fills).strokes.to_vec()).unwrap_or_default();
         assert!(!shown.is_empty() && shown.iter().all(|st| st.width == Some(0.0)), "{shown:?}");
+    }
+
+    /// Graduated clicked again before Unique Values is applied leaves the layer as it was (#5536).
+    #[test]
+    fn graduated_after_an_unapplied_unique_keeps_its_classes() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        let id = layer(&app, "Countries");
+        app.session.active_layer = Some(id);
+        app.run("layer.symbology", json!({"layer": id, "type": "graduated", "field": "pop_est", "classes": 7})).unwrap();
+        let before = app.session.map().layer(id).unwrap().renderer.clone();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(400.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                symbology(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Unique Values").click();
+        h.run_steps(3);
+        assert!(h.state().ui.symbology_pending.is_some());
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Graduated Colors").click();
+        h.run_steps(3);
+        assert!(h.state().ui.symbology_pending.is_none());
+        assert_eq!(h.state().session.map().layer(id).unwrap().renderer, before);
+    }
+
+    /// Returning to the layer's current type while Unique Values is pending also clears any
+    /// failed-switch retry error and field picker, leaving the renderer and undo stack unchanged.
+    #[test]
+    fn returning_to_applied_type_clears_failed_switch_retry() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = symbology_retry_harness();
+        let id = layer(h.state(), "retry");
+        let before = h.state().session.map().layer(id).unwrap().renderer.clone();
+        let undo = h.state().session.undo_depth();
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Unique Values").click();
+        h.run_steps(3);
+        assert!(h.state().ui.symbology_pending.is_some());
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Graduated Colors").click();
+        h.run_steps(3);
+        assert!(pending_symbology(h.state(), &h.ctx).is_some());
+        assert!(h.query_all_by_label("'a_empty' has no numeric values").next().is_some());
+        assert!(h.query_all_by_label("Choose a field to apply this renderer:").next().is_some());
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Single Symbol").click();
+        h.run_steps(3);
+        assert!(h.state().ui.symbology_pending.is_none());
+        assert!(pending_symbology(h.state(), &h.ctx).is_none());
+        assert_eq!(h.state().session.map().layer(id).unwrap().renderer, before);
+        assert_eq!(h.state().session.undo_depth(), undo);
+        assert!(h.query_all_by_label("Choose a field to apply this renderer:").next().is_none());
     }
 
     /// A size field with no usable automatic range still exposes bounds and can be applied,
