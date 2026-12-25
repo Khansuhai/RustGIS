@@ -298,15 +298,15 @@ impl FgbSource {
             .unwrap_or(Extent::EMPTY);
         let count = h.features_count();
         // An index can't be written without the count, so 0 is no features there. A file without
-        // one may say 0 for a count its writer didn't know.
-        let known = (count > 0 || h.index_node_size() > 0).then_some(count);
+        // one may say 0 for a count its writer didn't know: it may have features, and Z values.
+        let known_count = (count > 0 || h.index_node_size() > 0).then_some(count);
         let mut info = SourceInfo {
             name: h.name().filter(|n| !n.trim().is_empty()).unwrap_or(name).to_string(),
             format: "FlatGeobuf",
             geometry_type,
             fields,
             extent,
-            count: known,
+            count: known_count,
             crs: reproject.info_crs(),
             // The crate's index search assumes the default node size; other files are scanned.
             indexed: h.index_node_size() == flatgeobuf::packed_r_tree::PackedRTree::DEFAULT_NODE_SIZE && count > 0,
@@ -318,7 +318,7 @@ impl FgbSource {
             ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
         );
         if h.has_z() || h.has_m() {
-            info.drop_zm(known);
+            info.drop_zm(known_count);
         }
         let src = FgbSource {
             guard: crate::open_guard::Kept::now(),
@@ -1694,6 +1694,10 @@ mod geometry_fits_tests {
             let writer = flatgeobuf::FgbWriter::create_with_options("empty", GeometryKind::Point, options).unwrap();
             let mut bytes = Vec::new();
             writer.write(&mut bytes).unwrap();
+            // An indexed file with data after its header isn't empty: it is refused, not read as such.
+            let more = [&bytes[..], &[8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]].concat();
+            let read = super::super::open_bytes("more.fgb", more, None).and_then(|s| super::super::materialize(s.as_ref()));
+            assert!(!index || read.is_err());
             let source = super::super::open_bytes("empty.fgb", bytes, None).unwrap();
             assert_eq!(source.info().count, index.then_some(0), "index: {index}");
             assert_eq!(source.info().notes.is_empty(), index, "{:?}", source.info().notes);
