@@ -2514,6 +2514,10 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             forget_route(w);
             (w.result, w.error) = (None, None);
         }
+        if matches!(w.section, "profile" | "explore") && w.layer != layer {
+            forget_rows(w);
+            (w.result, w.error) = (None, None);
+        }
         if w.section == "georeference" && w.georef_owner.is_none() && w.layer != layer {
             forget_georef_answer(w);
         }
@@ -2923,7 +2927,12 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
         "profile" | "explore" => {
             heading(ui, if app.workflow.section == "profile" { "Profile every field" } else { "Histograms and correlations" });
+            let before = app.workflow.layer.clone();
             combo(ui, "wf_p", "Layer", &mut app.workflow.layer, &features);
+            if app.workflow.layer != before {
+                forget_rows(&mut app.workflow);
+                (app.workflow.result, app.workflow.error) = (None, None);
+            }
             let cmd = if app.workflow.section == "profile" { "data.profile" } else { "data.explore" };
             if ui.button(tl!("Run")).clicked() {
                 run(app, cmd, json!({"layer": app.workflow.layer}));
@@ -7195,6 +7204,84 @@ mod tests {
             app.run("project.new", json!({})).unwrap();
             landed(&mut app);
             assert_eq!((app.workflow.rows_request.1, &app.workflow.result, &app.workflow.error), (None, &None, &None));
+
+            // Neither does a project a script opened, past the app: an answer already shown goes too.
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            app.workflow.section = section;
+            app.follow_project_reads();
+            for answered in [true, false] {
+                run(&mut app, command, asked.clone());
+                if answered {
+                    landed(&mut app);
+                    assert!(app.workflow.result.is_some());
+                }
+                app.session.run("project.new", &json!({})).unwrap();
+                app.follow_project_reads();
+                landed(&mut app);
+                assert_eq!((app.workflow.rows_request.1, &app.workflow.result, &app.workflow.error), (None, &None, &None));
+                app = RustGisApp::with_sample();
+                app.reads_off_frame = true;
+                app.workflow.section = section;
+                app.follow_project_reads();
+            }
+
+            // A thread that doesn't start refuses the read, to retry: it isn't made on the window.
+            app.reads.fail_spawn = true;
+            run(&mut app, command, asked.clone());
+            assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("worker could not start")), "{:?}", app.workflow.error);
+            assert_eq!((app.workflow.rows_request.1, &app.workflow.result), (None, &None));
+        }
+    }
+
+    /// Another layer picked while a profile or an exploration is under way, or after it: the answer
+    /// about the first one isn't shown under the new one's name (#5768).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn another_layer_picked_leaves_a_profile_and_an_exploration() {
+        use egui_kittest::kittest::Queryable as _;
+        for (section, command) in [("profile", "data.profile"), ("explore", "data.explore")] {
+            for answered in [true, false] {
+                let mut app = RustGisApp::with_sample();
+                app.reads_off_frame = true;
+                app.workflow.section = section;
+                app.workflow.layer = "Cities".into();
+                run(&mut app, command, json!({"layer": "Cities"}));
+                let landed = |app: &mut RustGisApp| {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    while crate::readjob::land(app) {
+                        assert!(std::time::Instant::now() < end, "the rows were never read");
+                        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the read to land
+                    }
+                };
+                if answered {
+                    landed(&mut app);
+                    assert!(app.workflow.result.is_some());
+                }
+                let mut fonts = false;
+                let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(500.0, 900.0)).build_ui_state(
+                    move |ui, app: &mut RustGisApp| {
+                        if !fonts {
+                            crate::theme::install_fonts(ui.ctx(), &[], None);
+                            fonts = true;
+                            return;
+                        }
+                        workflows(app, ui, &Tokens::light());
+                    },
+                    app,
+                );
+                // While the read is under way the spinner keeps the frames coming.
+                h.run_steps(4);
+                assert_eq!(h.state().workflow.result.is_some(), answered, "the same layer keeps its answer");
+                let picker = |n: &egui_kittest::Node<'_>| n.value().as_deref() == Some("Cities");
+                h.query_all_by_role(egui::accesskit::Role::ComboBox).find(picker).expect("the layer picker").click();
+                h.run_steps(4);
+                h.get_by_label("Countries").click();
+                h.run_steps(4);
+                landed(h.state_mut());
+                let w = &h.state().workflow;
+                assert_eq!((w.layer.as_str(), w.rows_request.1, &w.result, &w.error), ("Countries", None, &None, &None));
+            }
         }
     }
 

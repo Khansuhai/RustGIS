@@ -5333,6 +5333,11 @@ impl RustGisApp {
     /// [`Self::reset_replaced_project`].
     fn follow_project_reads(&mut self) {
         if self.ui.reads_opened != self.session.opened {
+            // A profile or an exploration, shown or under way, is of the old project's layer.
+            if matches!(self.workflow.section, "profile" | "explore") {
+                analysispane::forget_rows(&mut self.workflow);
+                (self.workflow.result, self.workflow.error) = (None, None);
+            }
             self.retire_reads_of_replaced_project();
         }
     }

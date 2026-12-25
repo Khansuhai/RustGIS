@@ -2030,7 +2030,8 @@ pub struct FieldProfile {
     pub top: Vec<(String, usize)>,
 }
 
-/// Profiles every field of a dataset.
+/// Profiles every field of a dataset, or `Err` when the run was cancelled. A profile's `left_out`
+/// counts the values its `min`, `max` and `mean` leave out.
 pub fn profile_fields(ds: &Dataset) -> Result<Vec<FieldProfile>, crate::control::Cancelled> {
     use crate::control;
     const CHUNK: usize = 1024;

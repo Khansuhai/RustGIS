@@ -133,13 +133,13 @@ pub fn commands() -> Vec<C> {
         ),
         C::new("data.profile", "Data Engineering", "Analyze › Workflows", |s, p| rows_read(s, "data.profile", p, profile_rows))
         .scoped_read(crate::ScopedRead::Native)
-        .read_ahead("Data Engineering", false, |s, p, _| Ok(rows_ahead(s, "data.profile", "Data Engineering", p, profile_rows).into()))
+        .read_ahead("Data Engineering", true, |s, p, _| Ok(rows_ahead(s, "data.profile", "Data Engineering", p, profile_rows).into()))
         .roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"layer"?} → a notice when a numeric field's min, max and mean leave out values that aren't finite numbers: NaN, infinity, or text that isn't a number"#),
         C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", |s, p| rows_read(s, "data.explore", p, explore_rows))
             .scoped_read(crate::ScopedRead::Native)
-            .read_ahead("Exploratory Analysis", false, |s, p, _| Ok(rows_ahead(s, "data.explore", "Exploratory Analysis", p, explore_rows).into()))
+            .read_ahead("Exploratory Analysis", true, |s, p, _| Ok(rows_ahead(s, "data.explore", "Exploratory Analysis", p, explore_rows).into()))
             .roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out, or values that aren't finite numbers: NaN, infinity, or text that isn't a number)"#),
@@ -173,9 +173,11 @@ struct RowsRead {
 /// Works out one of the two from a layer by itself, with progress and Cancel.
 type RowsWork = fn(&rustgis_map::Layer, &Value) -> Result<RowsRead, String>;
 
-/// One of the two made ahead: the layer it read, whose rows are shared with the map's, not copied.
+/// One of the two made ahead: the layer it read, whose rows are shared with the map's, not copied,
+/// and what it was asked.
 struct RowsAhead {
     layer: rustgis_map::Layer,
+    asked: Value,
     read: Result<RowsRead, String>,
     /// Keeps the rows in Undo's memory budget while the read holds them.
     _retained: crate::undo_memory::ReadRows,
@@ -195,7 +197,7 @@ fn rows_ahead(s: &Session, command: &'static str, name: &'static str, p: &Value,
     let p = p.clone();
     Some(super::reads::ahead(name, format!("{command}:{}", layer.id), move || {
         let read = work(&layer, &p);
-        RowsAhead { layer, read, _retained: retained }
+        RowsAhead { layer, asked: p, read, _retained: retained }
     }))
 }
 
@@ -208,8 +210,9 @@ fn rows_read(s: &mut Session, command: &'static str, p: &Value, work: RowsWork) 
     let ahead = super::reads::take::<RowsAhead>(s, &format!("{command}:{id}"));
     let l = feature_layer(s, p)?;
     let read = match ahead {
-        Some(RowsAhead { layer: was, read, .. })
-            if was.name == l.name
+        Some(RowsAhead { layer: was, asked, read, .. })
+            if asked == *p
+                && was.name == l.name
                 && was.dataset.features.shares(&l.dataset.features)
                 && was.dataset.fields == l.dataset.fields
                 && was.definition_query == l.definition_query =>
@@ -5737,7 +5740,10 @@ fn explore_rows(l: &rustgis_map::Layer, p: &Value) -> Result<RowsRead, String> {
         Ok(query) => (query.is_filtered(), None),
         Err(error) => (false, Some(error)),
     };
+    // Usually found already: the map keeps the rows it drew the layer by, which this copy of it
+    // shares. When it has to be worked out here, Cancel is looked at only once that is done.
     let kept = if has_query { l.query_rows(ds) } else { None };
+    progress::check().map_err(cancelled)?;
     let mut hidden = 0usize;
     let mut cols: Vec<Vec<Option<f64>>> = fields.iter().map(|_| Vec::new()).collect();
     let mut skipped = vec![0usize; fields.len()];
