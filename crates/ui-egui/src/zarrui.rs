@@ -91,8 +91,27 @@ fn take(slot: &Answer) -> Option<Result<Vec<u8>, String>> {
     slot.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// Why another store can't be connected to while a slice is downloading.
+fn refusal() -> &'static str {
+    crate::tl!("Not connected: a slice of the open Zarr store is still downloading. Connect again once it is added.")
+}
+
 /// Moves fetches along, and acts when a batch is in.
 pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
+    let reading = matches!(app.ui.zarr.phase, Phase::Read(_));
+    advance(app, ctx);
+    // The download is over: a connect refused because of it, here or in the Web Data pane, can be
+    // made now.
+    if reading && !app.ui.zarr.busy() {
+        for error in [&mut app.ui.zarr.error, &mut app.ui.opendata.error] {
+            if error.as_deref() == Some(refusal()) {
+                *error = None;
+            }
+        }
+    }
+}
+
+fn advance(app: &mut RustGisApp, ctx: &egui::Context) {
     let st = &mut app.ui.zarr;
     if !st.busy() {
         return;
@@ -174,8 +193,6 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         Phase::Read(job) => {
             let Slice { plan, sel, name, crs: typed, owner } = *job;
             let got = std::mem::take(&mut st.got);
-            // A connect refused because of this download can be made now.
-            st.error = None;
             // Another project or map in view: the slice isn't its own (#5698).
             if !owner.in_view(&app.session) {
                 let why = if owner.in_project(&app.session) {
@@ -249,9 +266,7 @@ pub(crate) fn connect(app: &mut RustGisApp, address: String) -> Result<(), Strin
 pub(crate) fn connect_within(app: &mut RustGisApp, address: String, title: Option<String>, public: bool) -> Result<(), String> {
     let st = &mut app.ui.zarr;
     if matches!(st.phase, Phase::Read(_)) {
-        return Err(
-            crate::tl!("Not connected: a slice of the open Zarr store is still downloading. Connect again once it is added.").into()
-        );
+        return Err(refusal().into());
     }
     st.address = address;
     st.title = title;
@@ -770,11 +785,12 @@ pub(crate) mod tests {
                 (st.address.as_str(), &st.root, &st.title, st.public),
                 ("https://example.invalid/dem.zarr", &st.address, &None, false)
             );
-            // The dialog shows the refusal until the slice lands.
-            st.error = Some(refused);
+            // The dialog and the Web Data pane show the refusal until the slice lands.
+            st.error = Some(refused.clone());
+            app.ui.opendata.error = Some(refused);
             land_the_slice(&mut app);
             poll(&mut app, &egui::Context::default());
-            assert_eq!((app.ui.zarr.error.clone(), app.session.map().layers.len()), (None, 1), "{other}");
+            assert_eq!((&app.ui.zarr.error, &app.ui.opendata.error, app.session.map().layers.len()), (&None, &None, 1), "{other}");
             connect(&mut app, "https://example.invalid/other.zarr".into()).unwrap();
             assert_eq!(app.ui.zarr.root, "https://example.invalid/other.zarr");
         }
