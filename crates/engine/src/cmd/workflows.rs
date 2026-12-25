@@ -220,6 +220,7 @@ fn rows_read(s: &mut Session, command: &'static str, p: &Value, work: RowsWork) 
             read?
         }
         // Reading again here would hold the window: the read made on its thread is dropped.
+        Some(RowsAhead { asked, .. }) if asked != *p => return Err(format!("{}: the read was asked for other values: ask again", l.name)),
         Some(_) => return Err(format!("{}: the layer changed while its values were read: ask again", l.name)),
         None => work(l, p)?,
     };
