@@ -535,6 +535,10 @@ impl Losses for KmlLosses {
         self.geometry.add(&other.geometry);
         self.left_out.merge_whole(&other.left_out);
     }
+
+    fn left_out(&mut self) -> &mut LeftOut {
+        &mut self.left_out
+    }
 }
 
 /// The parts of a geometry element: (points, lines, polygons), MultiGeometry flattened.
@@ -942,9 +946,11 @@ impl Reader {
             self.lost.of(kind).geometry.add(lost);
         }
         // A kept track's details are the lines layer's; the placemark's own, every layer's it is in.
-        self.lost.of(BITS[1]).left_out.merge(&parts.left_out);
+        self.lost.leave_out(BITS[1], |left_out| left_out.merge(&parts.left_out));
+        self.lost.leave_out(kept, |left_out| {
+            count_elements(pm, "placemark", |c| PLACEMARK_DETAILS.contains(&local(c)) && holds_something(c), left_out);
+        });
         let lost = self.lost.of(kept);
-        count_elements(pm, "placemark", |c| PLACEMARK_DETAILS.contains(&local(c)) && holds_something(c), &mut lost.left_out);
         lost.dropped_keys += dropped_keys;
         if duplicates > 0 {
             lost.duplicate_entries += duplicates;

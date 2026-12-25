@@ -465,6 +465,10 @@ impl Losses for FeedLosses {
         self.lost_holes += other.lost_holes;
         self.left_out.merge_whole(&other.left_out);
     }
+
+    fn left_out(&mut self) -> &mut LeftOut {
+        &mut self.left_out
+    }
 }
 
 impl FeedLosses {
@@ -536,7 +540,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
                 if let Some(ds) = layers.get_mut(i) {
                     let picked = pick(&item);
                     ds.push_next(Some(g), attrs(&picked));
-                    count_left_out(&item, &picked, &mut lost.of(layer).left_out);
+                    lost.leave_out(layer, |left_out| count_left_out(&item, &picked, left_out));
                 }
             }
             Ok(None) => lost.of(0).without += 1,
@@ -988,6 +992,24 @@ mod tests {
         let tail = format!("at least {} more kinds (from first {cap} tracked)", cap - 6 + 1);
         assert!(got.contains("t0000 on 1 item"), "{got}");
         assert!(got.ends_with(&tail), "{got}");
+    }
+
+    /// The whole feed counts a detail its polygon had first on the points too, though they have as
+    /// many kinds of their own as are tracked before it.
+    #[test]
+    fn the_whole_feed_counts_a_detail_past_one_layers_cap() {
+        let item = |place: &str, detail: &str| format!("<item>{place}<{detail}>1</{detail}></item>");
+        let point = "<georss:point>45 -110</georss:point>";
+        let mut items = item("<georss:polygon>45 -110 46 -110 46 -111 45 -110</georss:polygon>", "elev");
+        items.extend((0..crate::xml::MAX_LEFT_OUT_KINDS).map(|i| item(point, &format!("t{i:04}"))));
+        items.push_str(&item(point, "elev").repeat(2));
+        let feed = format!(r#"<rss xmlns:georss="http://www.georss.org/georss"><channel>{items}</channel></rss>"#);
+        let layers = read("x.rss", feed.as_bytes()).unwrap();
+        assert_eq!(layers.len(), 2);
+        let said = |r: &ReadReport| r.messages.texts().find(|t| t.contains("left out")).unwrap().to_string();
+        assert!(said(&layers[0].1).contains("elev on 3 items"), "{}", said(&layers[0].1));
+        let polygons = said(layers[1].1.alone.as_ref().unwrap());
+        assert!(polygons.ends_with("elev on 1 item"), "{polygons}");
     }
 
     #[test]

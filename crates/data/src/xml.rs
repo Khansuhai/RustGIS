@@ -369,7 +369,7 @@ pub(crate) const MAX_LEFT_OUT_KINDS: usize = 256;
 /// Details of features that are kept, left out because their reader doesn't read them: how many
 /// features (by what they are) had an element of each name, bounded to the first
 /// [`MAX_LEFT_OUT_KINDS`] distinct kinds seen plus an overflow flag when further kinds are dropped.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct LeftOut {
     counts: BTreeMap<&'static str, BTreeMap<String, usize>>,
     tracked: usize,
@@ -414,8 +414,8 @@ impl LeftOut {
         self.overflowed |= other.overflowed;
     }
 
-    /// [`LeftOut::merge`] without the cap, for the few layers of one file: no kind a layer tracked
-    /// is lost to another layer's.
+    /// [`LeftOut::merge`] without the cap, for the few counts a layer's are the sum of: no kind one
+    /// of them tracked is lost to another's.
     pub(crate) fn merge_whole(&mut self, other: &Self) {
         for (place, by_name) in &other.counts {
             for (name, &count) in by_name {
@@ -443,17 +443,33 @@ impl LeftOut {
 /// What a reader of several layers lost, by the layers each loss happened in: a bit for each layer,
 /// or none for a loss no layer can be named for. `L` counts the losses of one kind of file.
 #[derive(Default)]
-pub(crate) struct LossesByLayer<L>(BTreeMap<u8, L>);
+pub(crate) struct LossesByLayer<L> {
+    by_layers: BTreeMap<u8, L>,
+    /// The details left out of the whole file, counted apart ([`LossesByLayer::leave_out`]): a kind
+    /// one layer has no room for ([`MAX_LEFT_OUT_KINDS`]) may be one the file already tracks, and
+    /// the layers' counts then add up to too few.
+    left_out: LeftOut,
+}
 
 /// Counts of losses that can be added up.
 pub(crate) trait Losses: Default {
     fn add(&mut self, other: &Self);
+
+    /// The details left out, counted with [`LossesByLayer::leave_out`].
+    fn left_out(&mut self) -> &mut LeftOut;
 }
 
 impl<L: Losses> LossesByLayer<L> {
     /// The counts of what is lost to each of `layers`.
     pub(crate) fn of(&mut self, layers: u8) -> &mut L {
-        self.0.entry(layers).or_default()
+        self.by_layers.entry(layers).or_default()
+    }
+
+    /// Counts, with `count`, details left out of each of `layers`: once for them and once for the
+    /// whole file.
+    pub(crate) fn leave_out(&mut self, layers: u8, count: impl Fn(&mut LeftOut)) {
+        count(&mut self.left_out);
+        count(self.of(layers).left_out());
     }
 
     /// Says, with `say`, everything the file lost in the first of `reports`, and in each one's
@@ -469,14 +485,16 @@ impl<L: Losses> LossesByLayer<L> {
                 report.alone = Some(Box::new(alone));
             }
             if i == 0 {
-                say(&self.sum(|_| true), report);
+                let mut whole = self.sum(|_| true);
+                *whole.left_out() = self.left_out.clone();
+                say(&whole, report);
             }
         }
     }
 
     fn sum(&self, counted: impl Fn(u8) -> bool) -> L {
         let mut sum = L::default();
-        for (_, losses) in self.0.iter().filter(|(layers, _)| counted(**layers)) {
+        for (_, losses) in self.by_layers.iter().filter(|(layers, _)| counted(**layers)) {
             sum.add(losses);
         }
         sum
@@ -742,6 +760,10 @@ mod tests {
         fn add(&mut self, other: &Self) {
             self.0.merge_whole(&other.0);
         }
+
+        fn left_out(&mut self) -> &mut LeftOut {
+            &mut self.0
+        }
     }
 
     /// A loss is said by the layers it happened in, or by every layer when the file gives none of
@@ -750,7 +772,7 @@ mod tests {
     fn a_loss_is_said_by_its_layers() {
         let mut lost = LossesByLayer::<Count>::default();
         for (layers, name) in [(1, "first"), (2, "second"), (1 | 2, "shared"), (4, "not_given"), (0, "none")] {
-            lost.of(layers).0.add("item", name, 1);
+            lost.leave_out(layers, |left_out| left_out.add("item", name, 1));
         }
         let say = |lost: &Count, report: &mut ReadReport| report.messages.push(left_out_list(&lost.0));
         let texts = |r: &ReadReport| r.messages.texts().map(str::to_string).collect::<Vec<_>>();
@@ -765,24 +787,27 @@ mod tests {
         assert!(texts(&reports[1]).is_empty());
     }
 
-    /// A layer with as many kinds as are tracked doesn't hide another layer's from the whole file.
+    /// A layer with as many kinds as are tracked still counts, for the whole file, a kind another
+    /// layer had first; and a layer whose losses are counted in two parts keeps the kinds of both.
     #[test]
-    fn the_whole_file_keeps_the_kinds_of_every_layer() {
+    fn a_full_layer_loses_no_kind_the_file_or_its_other_part_tracks() {
         let mut lost = LossesByLayer::<Count>::default();
+        let mut add = |layers, name: &str, n| lost.leave_out(layers, |left_out| left_out.add("item", name, n));
+        add(2, "elev", 1);
         for i in 0..MAX_LEFT_OUT_KINDS {
-            lost.of(1).0.add("item", &format!("t{i}"), 1);
+            add(1, &format!("t{i}"), 1);
         }
-        lost.of(2).0.add("item", "elev", 2);
-        let whole = left_out_list(&lost.sum(|_| true).0);
-        assert!(whole.starts_with("elev on 2 items, "), "{whole}");
-        assert!(whole.ends_with(&format!("{} more kinds", MAX_LEFT_OUT_KINDS + 1 - 6)), "{whole}");
-
-        // The kind the first layer had no room for may be the one the other layer tracked.
-        lost.of(1).0.add("item", "elev", 1);
-        let whole = left_out_list(&lost.sum(|_| true).0);
-        // Both layers' kinds are listed, so the count is the sum's and not one layer's cap.
-        let tracked = MAX_LEFT_OUT_KINDS + 1;
-        assert!(whole.ends_with(&format!("at least {} more kinds (from first {tracked} tracked)", tracked - 6)), "{whole}");
+        add(1, "elev", 2);
+        add(1 | 2, "shared", 4);
+        let mut reports = [ReadReport::default(), ReadReport::default()];
+        lost.say(&[1, 2], reports.iter_mut(), |lost, report| report.messages.push(left_out_list(&lost.0)));
+        let said = |r: &ReadReport| r.messages.texts().next().unwrap().to_string();
+        let whole = said(&reports[0]);
+        assert!(whole.starts_with("elev on 3 items, "), "{whole}");
+        assert!(whole.ends_with(&format!("(from first {MAX_LEFT_OUT_KINDS} tracked)")), "{whole}");
+        let alone = said(reports[0].alone.as_ref().unwrap());
+        assert!(alone.starts_with("shared on 4 items, "), "{alone}");
+        assert_eq!(said(reports[1].alone.as_ref().unwrap()), "shared on 4 items, elev on 1 item");
     }
 
     #[test]

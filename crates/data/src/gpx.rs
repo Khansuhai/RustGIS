@@ -100,6 +100,10 @@ impl Losses for GpxLosses {
         self.route_points += other.route_points;
         self.left_out.merge_whole(&other.left_out);
     }
+
+    fn left_out(&mut self) -> &mut LeftOut {
+        &mut self.left_out
+    }
 }
 
 impl GpxLosses {
@@ -175,7 +179,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
     for w in children(&gpx, "wpt") {
         match coord(&w) {
             Some(c) => {
-                count_left_out(&w, "waypoint", &POINT_ELEMENTS, &mut lost.of(WAYPOINTS).left_out);
+                lost.leave_out(WAYPOINTS, |left_out| count_left_out(&w, "waypoint", &POINT_ELEMENTS, left_out));
                 waypoints.push_next(Some(Geometry::Point(c)), point_attrs(&w));
             }
             None => lost.of(WAYPOINTS).skipped += 1,
@@ -208,13 +212,12 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
         let n = pts.len();
         if n >= 2 {
             routes.push_next(Some(Geometry::Line(vec![pts])), line_attrs(&r, n));
-            let route = lost.of(ROUTES);
-            route.route_points += unplaced;
+            lost.of(ROUTES).route_points += unplaced;
             let mut route_kept = LINE_ELEMENTS.to_vec();
             route_kept.push("rtept");
-            count_left_out(&r, "route", &route_kept, &mut route.left_out);
+            lost.leave_out(ROUTES, |left_out| count_left_out(&r, "route", &route_kept, left_out));
             for p in placed_pts {
-                count_left_out(&p, "route point", &[], &mut route.left_out);
+                lost.leave_out(ROUTES, |left_out| count_left_out(&p, "route point", &[], left_out));
             }
         } else {
             // Left out whole, said with the routes; its points aren't also a kept route's loss.
@@ -239,7 +242,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
                     lost.of(TRACKS | TRACK_POINTS).skipped += 1;
                     continue;
                 };
-                count_left_out(&p, "track point", &POINT_ELEMENTS, &mut lost.of(TRACK_POINTS).left_out);
+                lost.leave_out(TRACK_POINTS, |left_out| count_left_out(&p, "track point", &POINT_ELEMENTS, left_out));
                 part.push(c);
                 let mut attrs = vec![Value::Int(ti as i64 + 1), Value::Int(si as i64 + 1)];
                 attrs.extend(point_attrs(&p));
@@ -257,10 +260,10 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
         } else {
             let mut track_kept = LINE_ELEMENTS.to_vec();
             track_kept.push("trkseg");
-            count_left_out(&t, "track", &track_kept, &mut lost.of(TRACKS).left_out);
+            lost.leave_out(TRACKS, |left_out| count_left_out(&t, "track", &track_kept, left_out));
             // A segment's details are the track's: said only when the track is kept.
             for seg in children(&t, "trkseg") {
-                count_left_out(&seg, "track segment", &["trkpt"], &mut lost.of(TRACKS).left_out);
+                lost.leave_out(TRACKS, |left_out| count_left_out(&seg, "track segment", &["trkpt"], left_out));
             }
             tracks.push_next(Some(Geometry::Line(parts)), line_attrs(&t, count));
         }
