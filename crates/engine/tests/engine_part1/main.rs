@@ -2746,7 +2746,7 @@ fn proportional_symbols_take_the_sizes_they_are_given() {
     assert_eq!(set(&s), (lo, hi, 2.0, 40.0));
     let legend = s.map().layer_by_name("Cities").unwrap().renderer.legend();
     let sizes: Vec<f32> = legend.iter().map(|e| e.symbol.size).collect();
-    assert_eq!(sizes, [2.0, 2.0 + 38.0 * 0.707, 40.0]);
+    assert_eq!(sizes, [2.0, 2.0 + 38.0 * 0.5_f32.sqrt(), 40.0]);
     // Applied again on the same field, the sizes stay; values given are taken.
     s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "min": 0, "max": 2e7})).unwrap();
     assert_eq!(set(&s), (0.0, 2e7, 2.0, 40.0));

@@ -7123,7 +7123,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
         |ui| {
             ui.set_width(ui.available_width());
             // A row for each class: values that a legend lists as one are edited each on its own.
-            let legend = interface_legend(&l.renderer, l.renderer.class_entries());
+            let legend = interface_legend(&l.renderer, l.with_row_marks(l.renderer.class_entries()));
             // Unique Values legends sort their classes (by value or by label): row i shows class `order[i]`,
             // and the rows past them (`<all other values>`) keep their place.
             let order = l.renderer.class_order();
@@ -12841,37 +12841,46 @@ pub(crate) mod tests {
         }
     }
 
-    /// The Symbology pane's list draws them at one scale too (#5808).
+    /// The Symbology pane's list draws them at one scale too (#5808), also with stacked marks.
     #[test]
     fn proportional_symbols_rows_compare_in_the_symbology_pane() {
-        let app = RustGisApp::with_sample();
-        let l = app.session.map().layer_by_name("Cities").unwrap().clone();
-        let sizes: Vec<f32> = l.renderer.legend().iter().map(|e| e.symbol.size).collect();
-        assert_eq!(sizes.len(), 3, "the smallest, middle and largest value");
-        let mut fonts = false;
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(300.0, 200.0)).build_ui_state(
-            move |ui, app: &mut RustGisApp| {
-                if !fonts {
-                    crate::theme::install_fonts(ui.ctx(), &[], None);
-                    fonts = true;
-                    return;
-                }
-                legend_list(app, ui, &l, &Tokens::light());
-            },
-            app,
-        );
-        h.run_steps(3);
-        let circles = h.output().shapes.iter().filter_map(|c| match &c.shape {
-            egui::Shape::Circle(dot) => Some(2.0 * dot.radius),
-            _ => None,
-        });
-        let mut drawn: Vec<f32> = circles.collect();
-        // A row's circle is painted twice: its fill, then its outline.
-        drawn.dedup();
-        assert_eq!(drawn.len(), 3, "a circle a row: {drawn:?}");
-        assert!(drawn[2] <= 14.0, "the largest fits its patch: {drawn:?}");
-        for (size, across) in sizes.iter().zip(&drawn) {
-            assert!((across / drawn[2] - size / sizes[2]).abs() < 1e-3, "{drawn:?} for sizes {sizes:?}");
+        use rustgis_engine::map::{LineMark, LineMarkers, LineStroke};
+        let mark = LineMarkers { mark: LineMark::Marker(Marker::Circle), size: 10.0, ..LineMarkers::default() };
+        for marks in [Vec::new(), vec![LineStroke { markers: Some(mark), ..LineStroke::default() }]] {
+            let app = RustGisApp::with_sample();
+            let mut l = app.session.map().layer_by_name("Cities").unwrap().clone();
+            l.line_strokes = marks;
+            let sizes: Vec<f32> = l.renderer.legend().iter().map(|e| e.symbol.size).collect();
+            assert_eq!(sizes.len(), 3, "the smallest, middle and largest value");
+            let mut fonts = false;
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(300.0, 200.0)).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    if !fonts {
+                        crate::theme::install_fonts(ui.ctx(), &[], None);
+                        fonts = true;
+                        return;
+                    }
+                    legend_list(app, ui, &l, &Tokens::light());
+                },
+                app,
+            );
+            h.run_steps(3);
+            // The rows are painted, with no widget to ask for: each is known by its height in the
+            // list, which a circle's fill and its outline share.
+            let mut circles: Vec<(f32, f32)> = (h.output().shapes.iter())
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Circle(dot) => Some((dot.center.y, 2.0 * dot.radius)),
+                    _ => None,
+                })
+                .collect();
+            circles.sort_by(|a, b| a.0.total_cmp(&b.0));
+            circles.dedup_by_key(|c| c.0);
+            assert_eq!(circles.len(), 3, "a circle a row: {circles:?}");
+            let largest = circles[2].1;
+            assert!(largest <= 14.0, "the largest fits its patch: {circles:?}");
+            for (size, (_, across)) in sizes.iter().zip(&circles) {
+                assert!((across / largest - size / sizes[2]).abs() < 1e-3, "{circles:?} for sizes {sizes:?}");
+            }
         }
     }
 
