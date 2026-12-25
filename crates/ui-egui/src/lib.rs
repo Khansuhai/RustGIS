@@ -6344,11 +6344,11 @@ impl RustGisApp {
     }
 
     /// The name of a tool or workflow running in the background that will add a step to the active
-    /// recording when it lands. A cancelled one won't. A GeoLibre run in the browser is left out:
-    /// it has no Cancel, so one that never answers would keep the recording from stopping.
+    /// recording when it lands. A cancelled one won't. A GeoLibre run in the browser is left to
+    /// [`Self::recorded_web_run_name`].
     fn recorded_tool_run_name(&self) -> Option<&'static str> {
         let current = self.current_recording_gen()?;
-        let name = |tool: &'static str| rustgis_engine::analysis::tool(tool).map_or(tool, |t| t.name);
+        let name = Self::gp_tool_name;
         let own = |recording: Option<u64>| recording == Some(current);
         let plugin = self.gp.plugin_run.as_ref().filter(|job| own(job.recording) && !job.control.is_cancelled()).map(|job| name(job.tool));
         #[cfg(not(target_arch = "wasm32"))]
@@ -6357,6 +6357,18 @@ impl RustGisApp {
         #[cfg(target_arch = "wasm32")]
         let here = None;
         here.or(plugin)
+    }
+
+    /// The name of a GeoLibre run in the browser started in the active recording. Stop Recording
+    /// doesn't wait for it: it has no Cancel, so one that never answers would keep the recording
+    /// from stopping.
+    fn recorded_web_run_name(&self) -> Option<&'static str> {
+        let current = self.current_recording_gen()?;
+        self.gp.web_run.as_ref().filter(|(.., recording)| *recording == Some(current)).map(|(_, tool, ..)| Self::gp_tool_name(tool))
+    }
+
+    fn gp_tool_name(tool: &'static str) -> &'static str {
+        rustgis_engine::analysis::tool(tool).map_or(tool, |t| t.name)
     }
 
     /// A DuckDB file named by `key` in a recorded step, as the full path the layer keeps. A
@@ -8306,6 +8318,13 @@ impl RustGisApp {
                             "{tool} is still running: wait for it, or cancel it, before stopping recording.",
                             &[("tool", tl_raw!(tool))],
                         ));
+                    }
+                    if let Some(tool) = self.recorded_web_run_name() {
+                        let left = crate::i18n::fmt(
+                            "{tool} is still running, so the recording stopped without its step.",
+                            &[("tool", tl_raw!(tool))],
+                        );
+                        self.session.notify(left, false);
                     }
                 }
                 match self.ws.recording.take() {

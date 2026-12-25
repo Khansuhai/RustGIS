@@ -12543,6 +12543,27 @@ pub(crate) mod tests {
         plugins::unload(id);
     }
 
+    /// A GeoLibre run in the browser has no Cancel: Stop Recording doesn't wait for one started in
+    /// the recording, and says that its step is left out. One started before has no step to lose.
+    #[test]
+    fn stop_recording_says_the_browser_run_it_leaves_out() {
+        for started_before in [true, false] {
+            let mut app = RustGisApp::with_sample();
+            app.run("ui.taskRecord", json!({})).unwrap();
+            let current = app.current_recording_gen();
+            assert!(current.is_some());
+            app.gp.web_run = Some((1, "buffer", crate::Slot::default(), current.filter(|_| !started_before)));
+            let mark = app.session.notice_mark();
+            assert_eq!(app.run("ui.taskRecord", json!({"name": "Buffers"})).unwrap()["recording"], false);
+            let said = app
+                .session
+                .notices_since(mark)
+                .iter()
+                .any(|n| n.text == "Buffer is still running, so the recording stopped without its step.");
+            assert_eq!(said, !started_before, "{:?}", app.session.notices_since(mark));
+        }
+    }
+
     /// The tool running stays in view, with its Cancel button, when the pane goes back to the
     /// list of tools.
     #[cfg(not(target_arch = "wasm32"))]
