@@ -260,8 +260,8 @@ pub(crate) fn connect(app: &mut RustGisApp, address: String) -> Result<(), Strin
 
 /// [`connect`], to a store called `title`, which a document read from the internet named when
 /// `public`: its files are fetched only from there, however its name resolves. Refused, with the
-/// open store and its choices as they were, while a slice of that store is downloading: the slice
-/// is put together from it when it lands.
+/// open store and its choices as they were, while any slice is downloading: it is put
+/// together from the open store when it lands.
 pub(crate) fn connect_within(app: &mut RustGisApp, address: String, title: Option<String>, public: bool) -> Result<(), String> {
     let st = &mut app.ui.zarr;
     if matches!(st.phase, Phase::Read(_)) {
@@ -790,15 +790,14 @@ pub(crate) mod tests {
                 (st.address.as_str(), st.root.as_str(), &st.title, st.public),
                 ("https://example.invalid/dem.zarr", "https://example.invalid/dem.zarr", &None, false)
             );
-            // The dialog and the Web Data pane show the refusal until the slice lands, also when the
-            // language changed meanwhile.
-            st.error = Some(refused.clone());
-            app.ui.opendata.error = Some(refused);
+            // The dialog and the Web Data pane show the refusal until the slice lands, in whichever
+            // language it was said: another than now if the language changed meanwhile.
+            let translated = "refused, in the language before".to_string();
+            st.refused.push(translated.clone());
+            st.error = Some(refused);
+            app.ui.opendata.error = Some(translated);
             land_the_slice(&mut app);
-            let previous = crate::i18n::current();
-            crate::i18n::set_current(crate::i18n::lang_from_tag("zh").unwrap());
             poll(&mut app, &egui::Context::default());
-            crate::i18n::set_current(previous);
             assert_eq!((&app.ui.zarr.error, &app.ui.opendata.error, app.session.map().layers.len()), (&None, &None, 1), "{other}");
             connect(&mut app, "https://example.invalid/other.zarr".into()).unwrap();
             assert_eq!(app.ui.zarr.root, "https://example.invalid/other.zarr");
