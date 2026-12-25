@@ -98,7 +98,7 @@ impl Losses for GpxLosses {
         self.skipped += other.skipped;
         self.short_segments += other.short_segments;
         self.route_points += other.route_points;
-        self.left_out.merge(&other.left_out);
+        self.left_out.merge_whole(&other.left_out);
     }
 }
 
@@ -208,13 +208,13 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
         let n = pts.len();
         if n >= 2 {
             routes.push_next(Some(Geometry::Line(vec![pts])), line_attrs(&r, n));
-            let lost = lost.of(ROUTES);
-            lost.route_points += unplaced;
+            let route = lost.of(ROUTES);
+            route.route_points += unplaced;
             let mut route_kept = LINE_ELEMENTS.to_vec();
             route_kept.push("rtept");
-            count_left_out(&r, "route", &route_kept, &mut lost.left_out);
+            count_left_out(&r, "route", &route_kept, &mut route.left_out);
             for p in placed_pts {
-                count_left_out(&p, "route point", &[], &mut lost.left_out);
+                count_left_out(&p, "route point", &[], &mut route.left_out);
             }
         } else {
             // Left out whole, said with the routes; its points aren't also a kept route's loss.

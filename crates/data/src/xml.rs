@@ -406,6 +406,21 @@ impl LeftOut {
         self.overflowed |= other.overflowed;
     }
 
+    /// [`LeftOut::merge`] without the cap, for the few layers of one file: no kind a layer tracked
+    /// is lost to another layer's.
+    pub(crate) fn merge_whole(&mut self, other: &Self) {
+        for (place, by_name) in &other.counts {
+            for (name, &count) in by_name {
+                let mine = self.counts.entry(place).or_default().entry(name.clone()).or_insert_with(|| {
+                    self.tracked += 1;
+                    0
+                });
+                *mine = mine.saturating_add(count);
+            }
+        }
+        self.overflowed |= other.overflowed;
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_kinds(&self) -> usize {
         self.tracked
@@ -493,7 +508,7 @@ pub(crate) fn left_out_list(left_out: &LeftOut) -> String {
         .collect();
     if left_out.overflowed {
         let at_least = by_count.len().saturating_sub(6).saturating_add(1);
-        parts.push(format!("at least {at_least} more kinds (from first {MAX_LEFT_OUT_KINDS} tracked)"));
+        parts.push(format!("at least {at_least} more kinds (from first {} tracked)", by_count.len()));
     } else {
         let more = by_count.len().saturating_sub(6);
         if more > 0 {
@@ -708,6 +723,48 @@ mod tests {
             .join()
             .unwrap();
         assert!(r);
+    }
+
+    /// Counts one kind of loss, to check which layers it is said by.
+    #[derive(Default)]
+    struct Count(LeftOut);
+
+    impl Losses for Count {
+        fn add(&mut self, other: &Self) {
+            self.0.merge_whole(&other.0);
+        }
+    }
+
+    /// A loss is said by the layers it happened in, or by every layer when the file gives none of
+    /// them, and once for the file.
+    #[test]
+    fn a_loss_is_said_by_its_layers() {
+        let mut lost = LossesByLayer::<Count>::default();
+        for (layers, name) in [(1, "first"), (1 | 2, "shared"), (4, "not_given"), (0, "none")] {
+            lost.of(layers).0.add("item", name, 1);
+        }
+        let say = |lost: &Count, report: &mut ReadReport| report.messages.push(left_out_list(&lost.0));
+        let texts = |r: &ReadReport| r.messages.texts().map(str::to_string).collect::<Vec<_>>();
+        let mut reports = [ReadReport::default(), ReadReport::default()];
+        lost.say(&[1, 2], reports.iter_mut(), say);
+        let alone = reports.each_ref().map(|r| texts(r.alone.as_ref().unwrap()));
+        let shared = "none on 1 item, not_given on 1 item, shared on 1 item";
+        assert_eq!(alone, [vec![format!("first on 1 item, {shared}")], vec![shared.to_string()]]);
+        assert_eq!(texts(&reports[0]), alone[0], "the file's, on its first layer");
+        assert!(texts(&reports[1]).is_empty());
+    }
+
+    /// A layer with as many kinds as are tracked doesn't hide another layer's from the whole file.
+    #[test]
+    fn the_whole_file_keeps_the_kinds_of_every_layer() {
+        let mut lost = LossesByLayer::<Count>::default();
+        for i in 0..MAX_LEFT_OUT_KINDS {
+            lost.of(1).0.add("item", &format!("t{i}"), 1);
+        }
+        lost.of(2).0.add("item", "elev", 2);
+        let whole = left_out_list(&lost.sum(|_| true).0);
+        assert!(whole.starts_with("elev on 2 items, "), "{whole}");
+        assert!(whole.ends_with(&format!("{} more kinds", MAX_LEFT_OUT_KINDS + 1 - 6)), "{whole}");
     }
 
     #[test]

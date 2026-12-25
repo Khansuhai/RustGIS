@@ -533,7 +533,7 @@ impl Losses for KmlLosses {
         self.duplicate_placemarks += other.duplicate_placemarks;
         self.dropped_keys += other.dropped_keys;
         self.geometry.add(&other.geometry);
-        self.left_out.merge(&other.left_out);
+        self.left_out.merge_whole(&other.left_out);
     }
 }
 
@@ -1229,6 +1229,12 @@ mod tests {
 
         let one = read("a.kml", b"<kml><Placemark><Point><coordinates>1,2 3,4</coordinates></Point></Placemark></kml>").unwrap();
         assert!(one.len() == 1 && one[0].report.alone.is_none());
+
+        let clean = r#"<kml><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark>
+<Placemark><LineString><coordinates>0,0 1,1</coordinates></LineString></Placemark></kml>"#;
+        let clean = read("a.kml", clean.as_bytes()).unwrap();
+        assert_eq!(clean.len(), 2);
+        assert!(clean.iter().all(|l| l.report.messages.is_empty() && l.report.alone.as_ref().unwrap().messages.is_empty()));
     }
 
     /// A placemark left out whole is said once, as one: the parts of it that couldn't be read

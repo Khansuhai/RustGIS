@@ -293,7 +293,7 @@ impl Losses for FeedLosses {
         self.without += other.without;
         self.excess_points += other.excess_points;
         self.lost_holes += other.lost_holes;
-        self.left_out.merge(&other.left_out);
+        self.left_out.merge_whole(&other.left_out);
     }
 }
 

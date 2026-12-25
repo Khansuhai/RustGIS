@@ -391,8 +391,11 @@ fn a_layer_picked_says_its_own_losses() {
                 let mark = s.notice_mark();
                 s.run(command, &p).unwrap();
                 let said: Vec<String> = s.notices_since(mark).iter().filter(|n| n.loss().is_some()).map(|n| n.text.clone()).collect();
-                // A list of details is compared to its end: it may not go on with another layer's.
-                let says = |n: &str, w: &str| if w.starts_with("left out: ") { n.ends_with(w) } else { n.contains(w) };
+                // A list of details is compared to its end, as it may not go on with another layer's,
+                // and any other notice from its start, where its count is.
+                let says = |n: &str, w: &str| {
+                    if w.starts_with("left out: ") { n.ends_with(w) } else { n.strip_prefix("a: ").unwrap_or(n).starts_with(w) }
+                };
                 let as_wanted = said.len() == want.len() && want.iter().all(|w| said.iter().any(|n| says(n, w)));
                 assert!(as_wanted, "{command} {} {pick:?}: {said:#?}", p["path"]);
             }
