@@ -12509,21 +12509,31 @@ pub(crate) mod tests {
     fn a_plugin_tool_goes_only_to_the_recording_it_was_started_in() {
         use rustgis_engine::plugins;
         let _turn = crate::fetching::turn();
+        struct Unload(&'static str);
+        impl Drop for Unload {
+            fn drop(&mut self) {
+                plugins::unload(self.0);
+            }
+        }
         let id = "ui-recorded-tool";
         plugins::load(plugins::Package::from_zip(&plugins::testing::package(id, &[])).unwrap(), "test").unwrap();
+        let _unload = Unload(id);
         let mut app = RustGisApp::with_sample();
         let ctx = egui::Context::default();
         let start = |app: &mut RustGisApp| {
             start_plugin_run(app, "plugin:ui-recorded-tool/m", &json!({"input": "Cities"}), &ctx);
             assert!(app.gp.plugin_run.is_some(), "{:?}", app.gp.last);
         };
-        let land = |app: &mut RustGisApp| {
+        let ended = |app: &mut RustGisApp| {
             let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while app.gp.plugin_run.is_some() {
                 assert!(std::time::Instant::now() < end, "the run never landed");
                 std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the plugin's tool lands
                 poll_plugin_run(app, &ctx);
             }
+        };
+        let land = |app: &mut RustGisApp| {
+            ended(app);
             assert!(!matches!(app.gp.last, Some((false, _))), "{:?}", app.gp.last);
         };
         start(&mut app);
@@ -12540,27 +12550,36 @@ pub(crate) mod tests {
         start(&mut app);
         app.gp.plugin_run.as_ref().unwrap().control.cancel();
         assert_eq!(app.run("ui.taskRecord", json!({"name": "Points"})).unwrap()["recording"], false);
-        plugins::unload(id);
+        // It ends before the plugin is unloaded.
+        ended(&mut app);
     }
 
     /// A GeoLibre run in the browser has no Cancel: Stop Recording doesn't wait for one started in
     /// the recording, and says that its step is left out. One started before has no step to lose.
     #[test]
     fn stop_recording_says_the_browser_run_it_leaves_out() {
+        use rustgis_engine::data::loss::LossCode;
         for started_before in [true, false] {
             let mut app = RustGisApp::with_sample();
             app.run("ui.taskRecord", json!({})).unwrap();
             let current = app.current_recording_gen();
             assert!(current.is_some());
             app.gp.web_run = Some((1, "buffer", crate::Slot::default(), current.filter(|_| !started_before)));
+            let left_out = |app: &RustGisApp, mark| {
+                let notices = app.session.notices_since(mark);
+                let mut losses = notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedRecordedStep));
+                losses.next().map(|n| n.text.clone())
+            };
+            // A name the task can't have: the recording goes on, so nothing is left out yet.
+            app.ws.recording = Some(vec![serde_json::from_value(json!({"title": "Undo", "command": "edit.undo"})).unwrap()]);
+            let mark = app.session.notice_mark();
+            app.run("ui.taskRecord", json!({"name": "n".repeat(201)})).unwrap_err();
+            assert!(app.ws.recording.is_some());
+            assert_eq!(left_out(&app, mark), None);
             let mark = app.session.notice_mark();
             assert_eq!(app.run("ui.taskRecord", json!({"name": "Buffers"})).unwrap()["recording"], false);
-            let said = app
-                .session
-                .notices_since(mark)
-                .iter()
-                .any(|n| n.text == "Buffer is still running, so the recording stopped without its step.");
-            assert_eq!(said, !started_before, "{:?}", app.session.notices_since(mark));
+            let text = "Buffer is still running, so the recording stopped without its step.";
+            assert_eq!(left_out(&app, mark), (!started_before).then(|| text.to_string()));
         }
     }
 

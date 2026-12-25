@@ -8319,14 +8319,13 @@ impl RustGisApp {
                             &[("tool", tl_raw!(tool))],
                         ));
                     }
-                    if let Some(tool) = self.recorded_web_run_name() {
-                        let left = crate::i18n::fmt(
-                            "{tool} is still running, so the recording stopped without its step.",
-                            &[("tool", tl_raw!(tool))],
-                        );
-                        self.session.notify(left, false);
-                    }
                 }
+                // Said once the recording has stopped: a task that can't be made keeps it going.
+                let left_out = self.recorded_web_run_name().map(|tool| {
+                    let text =
+                        crate::i18n::fmt("{tool} is still running, so the recording stopped without its step.", &[("tool", tl_raw!(tool))]);
+                    rustgis_engine::data::loss::Note::loss(rustgis_engine::data::loss::LossCode::DroppedRecordedStep, text)
+                });
                 match self.ws.recording.take() {
                     None => {
                         self.ws.recording = Some(Vec::new());
@@ -8343,6 +8342,9 @@ impl RustGisApp {
                     }
                     Some(steps) if steps.is_empty() => {
                         self.report_skipped_renewals();
+                        if let Some(left_out) = left_out {
+                            self.session.say(left_out);
+                        }
                         self.session.notify(tl!("Nothing was recorded, so no task was made."), false);
                         return Ok(json!({"recording": false, "steps": 0}));
                     }
@@ -8359,6 +8361,9 @@ impl RustGisApp {
                             }
                         };
                         self.report_skipped_renewals();
+                        if let Some(left_out) = left_out {
+                            self.session.say(left_out);
+                        }
                         if let Some(task) = r.get("task").and_then(Value::as_str) {
                             self.ws.task = task.to_string();
                             self.ws.task_step = 0;

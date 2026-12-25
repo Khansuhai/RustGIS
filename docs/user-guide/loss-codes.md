@@ -455,6 +455,14 @@ A session script leaves out commands, or has them only as comments: the session 
 
 **What to do:** Read the comments in the script: fill in what was taken out, or do the steps it names again by hand. Turn the session log on before work you want a script of.
 
+### `dropped.recorded-step` { #dropped.recorded-step }
+
+A recorded task was made without the step of a tool that was still running when the recording stopped.
+
+**Where you see it:** Stop Recording in the browser, while a GeoLibre tool started in the recording runs. Such a tool can't be cancelled there, so the recording doesn't wait for it.
+
+**What to do:** Add the tool to the task as a step by hand, or record it again and stop the recording once the tool has ended.
+
 ### `dropped.source-details` { #dropped.source-details }
 
 Unsupported details of a saved data source were left out when this session replaced its configuration.

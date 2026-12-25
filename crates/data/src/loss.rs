@@ -149,6 +149,12 @@ loss_codes! {
         "A session script leaves out commands, or has them only as comments: the session log no longer held them (past its limit, cleared, or run while it was off), or they can't be run as they ran (they failed, their parameters were cut or had secrets taken out, or a file they read is gone).",
         "Read the comments in the script: fill in what was taken out, or do the steps it names again by hand. Turn the session log on before work you want a script of.",
     ),
+    DroppedRecordedStep => (
+        "dropped.recorded-step",
+        Dropped,
+        "A recorded task was made without the step of a tool that was still running when the recording stopped.",
+        "Add the tool to the task as a step by hand, or record it again and stop the recording once the tool has ended.",
+    ),
     DroppedSourceDetails => (
         "dropped.source-details",
         Dropped,
