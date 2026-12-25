@@ -252,6 +252,11 @@ pub(crate) fn connect_within(app: &mut RustGisApp, public: bool) {
     let a = st.address.trim().trim_end_matches('/').to_string();
     if a.is_empty() {
         st.error = Some(crate::tl!("Give a Zarr store's address or folder").to_string());
+        // Nothing to pick from without an address. A slice still being read keeps its store.
+        st.info = None;
+        if !matches!(st.phase, Phase::Read(_)) {
+            st.store = None;
+        }
         return;
     }
     st.error = None;
@@ -264,6 +269,7 @@ pub(crate) fn connect_within(app: &mut RustGisApp, public: bool) {
         }
         st.queue.clear();
         st.waiting.clear();
+        st.got.clear();
     }
     let lower = a.to_ascii_lowercase();
     st.root = a.clone();
@@ -732,8 +738,16 @@ mod tests {
             st.store = Some(zarr::parse_store(&[("zarr.json".into(), root.to_string().into_bytes())]).unwrap());
             add(&mut app, zarr::Selection { variable: "elev".into(), index: vec![], window: None }, &[]);
             let mark = app.session.notice_mark();
+            app.ui.zarr.info = Some(json!({"variables": []}));
+            app.ui.zarr.got.insert("elev/c/0/0".into(), vec![0; 8]);
             // Its files land after what happens meanwhile.
             then(&mut app);
+            if app.ui.zarr.address == " " {
+                assert!(app.ui.zarr.info.is_none(), "no address leaves nothing to pick from");
+            }
+            if why == Some("its data source changed") {
+                assert!(app.ui.zarr.got.is_empty(), "a slice left keeps none of its files");
+            }
             let st = &mut app.ui.zarr;
             st.crs = "typed for the next slice".into();
             st.queue.clear();
