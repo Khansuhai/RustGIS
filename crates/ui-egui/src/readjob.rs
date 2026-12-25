@@ -90,6 +90,18 @@ impl Reads {
     pub(crate) fn cancel_info_chart(&mut self, request: u64) {
         self.cancel_where(|a| matches!(a.then, Some(Completion::InfoChart(id)) if id == request));
     }
+    /// The status bar's Cancel leaves what waits behind the run too, but not what is asked after it.
+    /// Called before a request is queued: those waiting when it was pressed are left now.
+    fn leave_cancelled(&mut self) {
+        if let Some(job) = &mut self.job
+            && job.gone.is_none()
+            && job.cancel_waiting
+            && job.control.is_cancelled()
+        {
+            job.cancel_waiting = false;
+            self.cancelled.append(&mut self.waiting);
+        }
+    }
     fn cancel_where(&mut self, belongs: impl Fn(&Asked) -> bool) {
         if let Some(job) = &mut self.job
             && belongs(&job.asked)
@@ -423,14 +435,21 @@ fn run_presented(
     if let (Some(dataset), Some(ahead)) = (preview, ahead.as_mut()) {
         ahead.keep_preview(dataset);
     }
+    app.reads.leave_cancelled();
     // Load All asked again for a layer it is reading already.
     if command == "layer.loadAll"
         && let Some((instance, _)) = &layer
-        // (One whose map or project went never loads it: a new request waits behind it.)
-        && app.reads.job.iter().filter(|j| j.gone.is_none()).map(|j| &j.asked).chain(&app.reads.waiting)
-            .any(|a| a.command == command && a.layer == Some(*instance))
     {
-        return Ok(json!({"reading": instance}));
+        let recording = app.current_recording_gen();
+        // (One cancelled, or whose map or project went, never loads it: a new request waits behind it.)
+        let running = app.reads.job.iter_mut().filter(|j| j.gone.is_none() && !j.control.is_cancelled()).map(|j| &mut j.asked);
+        if let Some(asked) = running.chain(&mut app.reads.waiting).find(|a| a.command == command && a.layer == Some(*instance)) {
+            // Asked for in a recording now, so its step goes there.
+            if recording.is_some() {
+                asked.recording = recording;
+            }
+            return Ok(json!({"reading": instance}));
+        }
     }
     let archive = matches!(command, "map.reloadTiles" | "map.repairTiles").then(|| reads::archive_target(&app.session, &p)).flatten();
     if let Some((i, _)) = &archive
@@ -1193,7 +1212,9 @@ pub(crate) fn earth_engine_pending(app: &RustGisApp) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
     // One asked for before the recording started leaves no step in it, so isn't waited for.
-    let records = |asked: &Asked| asked.recording == app.current_recording_gen() && app.records_command(asked.command, &asked.params);
+    let records = |asked: &Asked| {
+        asked.recording.is_some() && asked.recording == app.current_recording_gen() && app.records_command(asked.command, &asked.params)
+    };
     if let Some(job) = &app.reads.job
         && job.gone.is_none()
         && !job.control.is_cancelled()
@@ -4914,6 +4935,46 @@ mod tests {
         // What is run after them is recorded as before.
         app.run("layer.rename", json!({"layer": "Cities", "name": "Towns"})).unwrap();
         assert_eq!(app.ws.recording.as_ref().unwrap().len(), 2);
+    }
+
+    /// Load All asked again in a recording, for a layer a read from before it is loading, is the
+    /// recording's; one asked again after a cancel reads the layer anew (#5807).
+    #[test]
+    fn load_all_asked_again_is_the_recordings_or_replaces_a_cancelled_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streamed.geojson");
+        std::fs::write(&path, r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8,47]}}]}"#)
+            .unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        let add = |app: &mut RustGisApp| {
+            app.run("layer.addData", json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"].as_u64().unwrap() as u32
+        };
+        let id = add(&mut app);
+        assert!(run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap().get("started").is_some());
+        app.run("ui.taskRecord", json!({})).unwrap();
+        assert!(recorded_running_name(&app).is_none());
+        assert!(run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap().get("reading").is_some());
+        assert_eq!(recorded_running_name(&app), Some("Load All Features"));
+        landed(&mut app, 60);
+        let commands = |app: &RustGisApp| app.ws.recording.as_ref().unwrap().iter().map(|s| s.command.clone()).collect::<Vec<_>>();
+        assert_eq!(commands(&app), ["layer.loadAll"]);
+
+        // Cancel leaves the run and the one waiting, not the two asked after it.
+        let layers = [add(&mut app), add(&mut app)];
+        let before = commands(&app).len();
+        for id in layers {
+            run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap();
+        }
+        app.reads.cancel_for_tests();
+        for (id, waiting) in layers.into_iter().zip([1, 2]) {
+            assert_eq!(run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap()["waiting"], waiting);
+        }
+        landed(&mut app, 60);
+        for id in layers {
+            assert!(!app.session.map().layer(id).unwrap().is_streamed(), "{:?}", app.session.notices);
+        }
+        assert_eq!(commands(&app)[before..], ["layer.loadAll", "layer.loadAll"]);
     }
 
     /// Stopping Record Task (`ui.taskRecord`) is blocked while a recorded mutating readjob is
