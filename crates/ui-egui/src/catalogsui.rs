@@ -52,9 +52,16 @@ pub struct State {
     pub locked: bool,
     waiting: Option<(Asked, Answer)>,
     /// Overture's files being opened (their headers read), every one before any is added.
-    opening: Option<(Vec<String>, AskedIn, Vec<Slot<Result<(), String>>>)>,
+    opening: Option<Opening>,
     pub error: Option<String>,
     pub info: Option<String>,
+}
+
+/// Overture's files being opened, and where they were asked for.
+struct Opening {
+    urls: Vec<String>,
+    from: AskedIn,
+    slots: Vec<Slot<Result<(), String>>>,
 }
 
 impl Default for State {
@@ -105,7 +112,7 @@ fn open_files(app: &mut RustGisApp, urls: Vec<String>, from: AskedIn) {
             slot
         })
         .collect();
-    app.ui.catalogs.opening = Some((urls, from, slots));
+    app.ui.catalogs.opening = Some(Opening { urls, from, slots });
 }
 
 /// Whether an Overture request may go on in the project and, when its next step takes the map in
@@ -124,13 +131,13 @@ fn still_there(app: &mut RustGisApp, from: AskedIn, on_map: bool) -> Result<(), 
 
 /// Adds Overture's files once every one is open.
 fn poll_opening(app: &mut RustGisApp, ctx: &egui::Context) {
-    let Some((_, _, slots)) = &app.ui.catalogs.opening else { return };
+    let Some(Opening { slots, .. }) = &app.ui.catalogs.opening else { return };
     let done: Vec<Option<Result<(), String>>> = slots.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect();
     if done.iter().any(Option::is_none) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
         return;
     }
-    let Some((urls, from, _)) = app.ui.catalogs.opening.take() else { return };
+    let Some(Opening { urls, from, .. }) = app.ui.catalogs.opening.take() else { return };
     let failed = done.into_iter().flatten().find_map(Result::err);
     let st = &app.ui.catalogs;
     let (theme, ty) = (st.theme.clone(), st.ty.clone());
@@ -268,6 +275,10 @@ pub fn overture(app: &mut RustGisApp, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new(tl!("Overture Maps' open data: buildings, places, transportation, administrative divisions, base layers and addresses. Where the map is, its features are read in place from Overture's GeoParquet files (zoom to a city or smaller); the whole world comes as map tiles.")).weak());
     let busy = app.ui.catalogs.waiting.is_some() || app.ui.catalogs.opening.is_some();
     egui::Grid::new("overture").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
+        // The files are added as the theme and type picked: not to be changed while they are fetched.
+        if busy {
+            ui.disable();
+        }
         let st = &mut app.ui.catalogs;
         let input_label = ui.label(tl!("Theme"));
         egui::ComboBox::from_id_salt("ov_theme")
@@ -558,7 +569,8 @@ mod tests {
                     _ => None,
                 };
                 if step == "files" {
-                    app.ui.catalogs.opening = Some((vec![url.into()], from, vec![Slot::new(std::sync::Mutex::new(Some(Ok(()))))]));
+                    app.ui.catalogs.opening =
+                        Some(Opening { urls: vec![url.into()], from, slots: vec![Slot::new(std::sync::Mutex::new(Some(Ok(()))))] });
                 }
                 match switch {
                     "map" => app.session.project.active_map = 1,
