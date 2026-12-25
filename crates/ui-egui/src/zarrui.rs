@@ -96,6 +96,7 @@ fn take(slot: &Answer) -> Option<Result<Vec<u8>, String>> {
 
 /// Moves fetches along, and acts when a batch is in.
 pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
+    // Read before the fetches move on: the batch that lands in `drive_fetches` ends the download.
     let reading = matches!(app.ui.zarr.phase, Phase::Read(_));
     drive_fetches(app, ctx);
     // The download is over: a connect refused because of it, here or in the Web Data pane, can be
