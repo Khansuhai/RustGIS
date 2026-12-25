@@ -97,7 +97,7 @@ fn take(slot: &Answer) -> Option<Result<Vec<u8>, String>> {
 /// Moves fetches along, and acts when a batch is in.
 pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     let reading = matches!(app.ui.zarr.phase, Phase::Read(_));
-    advance(app, ctx);
+    drive_fetches(app, ctx);
     // The download is over: a connect refused because of it, here or in the Web Data pane, can be
     // made now.
     if reading && !app.ui.zarr.busy() {
@@ -110,7 +110,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     }
 }
 
-fn advance(app: &mut RustGisApp, ctx: &egui::Context) {
+fn drive_fetches(app: &mut RustGisApp, ctx: &egui::Context) {
     let st = &mut app.ui.zarr;
     if !st.busy() {
         return;
@@ -258,15 +258,14 @@ pub(crate) fn connect(app: &mut RustGisApp, address: String) -> Result<(), Strin
     connect_within(app, address, None, false)
 }
 
-/// [`connect`], to a store called `title`, which a document read from the internet named when
-/// `public`: its files are fetched only from there, however its name resolves. Refused, with the
-/// open store and its choices as they were, while any slice is downloading: it is put
+/// [`connect`], to a store called `title` when it has one, which a document read from the internet
+/// named when `public`: its files are fetched only from there, however its name resolves. Refused,
+/// with the open store and its choices as they were, while any slice is downloading: it is put
 /// together from the open store when it lands.
 pub(crate) fn connect_within(app: &mut RustGisApp, address: String, title: Option<String>, public: bool) -> Result<(), String> {
     let st = &mut app.ui.zarr;
     if matches!(st.phase, Phase::Read(_)) {
-        let why =
-            crate::tl!("Not connected: a slice of the open Zarr store is still downloading. Connect again once it is added.").to_string();
+        let why = crate::tl!("Not connected: a slice of the open Zarr store is still downloading. Try again once it is added.").to_string();
         if !st.refused.contains(&why) {
             st.refused.push(why.clone());
         }
