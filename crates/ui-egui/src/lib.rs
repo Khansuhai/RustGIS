@@ -6100,7 +6100,7 @@ impl RustGisApp {
         }
         if r.is_ok() && !queued_window {
             if resolved_lineage == Some(true) {
-                if self.current_recording_gen().is_some() {
+                if self.ws.recording.is_some() {
                     self.session.notify(
                         tl!(
                             "This service layer isn't recorded: its tile discovery crossed origins, and a task could use a different login."
@@ -6127,7 +6127,7 @@ impl RustGisApp {
                     object.remove("request");
                 }
                 self.record_step(id, &replay, active);
-            } else if id == "ee.renew" && self.current_recording_gen().is_some() {
+            } else if id == "ee.renew" && self.ws.recording.is_some() {
                 if let Ok(answer) = &r
                     && let Some(replay) = self.recorded_ee_renew_params(&params, answer)
                 {
