@@ -772,7 +772,9 @@ mod tests {
         // The kind the first layer had no room for may be the one the other layer tracked.
         lost.of(1).0.add("item", "elev", 1);
         let whole = left_out_list(&lost.sum(|_| true).0);
-        assert!(whole.contains(&format!("at least {} more kinds", MAX_LEFT_OUT_KINDS + 1 - 6)), "{whole}");
+        // Both layers' kinds are listed, so the count is the sum's and not one layer's cap.
+        let tracked = MAX_LEFT_OUT_KINDS + 1;
+        assert!(whole.ends_with(&format!("at least {} more kinds (from first {tracked} tracked)", tracked - 6)), "{whole}");
     }
 
     #[test]
