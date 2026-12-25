@@ -62,21 +62,24 @@ pub fn commands() -> Vec<C> {
         .when(need_any_selection),
         C::new("select.all", "Select All", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
-            let n = s.map().layer(id).map(|l| l.dataset.features.len()).unwrap_or(0);
-            set(s, id, (0..n).collect(), Mode::New);
+            let l = s.map().layer(id).ok_or("no layer")?;
+            // As every selection tool, only the features drawn (#5836).
+            let rows = drawn_row_numbers(l, s.scale()).collect();
+            set(s, id, rows, Mode::New);
             say_streamed_covered(s, id, Covered::Selected);
             Ok(Value::Null)
-        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
+        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)} → only the features drawn: the ones a definition query, time window or display filter hides aren't selected"#)
         .when(need_layer),
         C::new("select.switch", "Switch Selection", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
             let l = s.map().layer(id).ok_or("no layer")?;
             let selected = l.selection_mask();
-            let rows: Vec<usize> = (0..l.dataset.features.len()).filter(|r| selected.get(*r) != Some(&true)).collect();
+            // A selected feature hidden since is left out too, as one drawn is.
+            let rows = drawn_row_numbers(l, s.scale()).filter(|r| selected.get(*r) != Some(&true)).collect();
             set(s, id, rows, Mode::New);
             say_streamed_covered(s, id, Covered::Switched);
             Ok(Value::Null)
-        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
+        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)} → only the features drawn: the ones a definition query, time window or display filter hides aren't selected"#)
         .when(need_layer),
         C::new("select.zoomTo", "Zoom To Selection", "Home › Selection", |s, _| {
             let ids: Vec<u32> = s.map().layers.iter().filter(|l| !l.selection.is_empty()).map(|l| l.id).collect();
@@ -121,6 +124,12 @@ pub fn commands() -> Vec<C> {
     ];
     commands.extend(info::commands());
     commands
+}
+
+/// The rows of a layer drawn at a scale denominator: those its definition query, time window and
+/// display filters let through.
+fn drawn_row_numbers(l: &rustgis_map::Layer, scale: f64) -> impl Iterator<Item = usize> + use<> {
+    l.drawn_rows(scale).into_iter().enumerate().filter_map(|(r, drawn)| drawn.then_some(r))
 }
 
 #[derive(Clone, Copy, PartialEq)]

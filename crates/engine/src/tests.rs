@@ -18735,6 +18735,44 @@ fn select_all_and_switch_on_a_streamed_layer_say_how_much_they_covered() {
     }
 }
 
+/// Select All and Switch Selection take only the features drawn, as Select By Attributes does: the
+/// ones a definition query or a display filter hides stay out, and Delete leaves them (#5836).
+#[test]
+fn select_all_and_switch_leave_out_hidden_features() {
+    let mut s = Session::new(sample::world_project());
+    let countries = json!({"layer": "Countries"});
+    let selection = |s: &Session| s.map().layer_by_name("Countries").unwrap().selection.clone();
+    let count = |s: &Session| s.map().layer_by_name("Countries").unwrap().dataset.features.len();
+    let whole = count(&s);
+    for hide in [
+        ("layer.definitionQuery", json!({"layer": "Countries", "where": "continent = 'Europe'"})),
+        ("layer.displayFilters", json!({"layer": "Countries", "filters": [{"where": "continent = 'Europe'"}]})),
+    ] {
+        s.run("select.all", &countries).unwrap();
+        assert_eq!(selection(&s).len(), whole, "nothing is hidden");
+        s.run(hide.0, &hide.1).unwrap();
+        s.run("select.byAttributes", &json!({"layer": "Countries", "where": "1 = 1"})).unwrap();
+        let drawn = selection(&s);
+        assert!(!drawn.is_empty() && drawn.len() < whole, "{}", hide.0);
+
+        s.run("select.all", &countries).unwrap();
+        assert_eq!(selection(&s), drawn, "{}: Select All", hide.0);
+        s.run("select.switch", &countries).unwrap();
+        assert!(selection(&s).is_empty(), "{}: Switch, all of the drawn selected", hide.0);
+        s.run("select.rows", &json!({"layer": "Countries", "rows": [drawn[0]]})).unwrap();
+        s.run("select.switch", &countries).unwrap();
+        assert_eq!(selection(&s), drawn[1..], "{}: Switch, one selected", hide.0);
+
+        s.run("select.all", &countries).unwrap();
+        s.run("edit.delete", &json!({})).unwrap();
+        assert_eq!(count(&s), whole - drawn.len(), "{}: Delete", hide.0);
+        s.run("edit.undo", &json!({})).unwrap();
+        s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": ""})).unwrap();
+        s.run("layer.displayFilters", &json!({"layer": "Countries", "filters": []})).unwrap();
+        assert_eq!(count(&s), whole);
+    }
+}
+
 /// Removes the file when dropped.
 #[cfg(not(target_arch = "wasm32"))]
 fn scopeguard_remove(path: &std::path::Path) -> impl Drop + use<'_> {
