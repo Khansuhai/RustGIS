@@ -8265,7 +8265,7 @@ impl RustGisApp {
                         .or_else(|| crate::readjob::recorded_running_name(self))
                         .or_else(|| self.recorded_window_read_name());
                     #[cfg(target_arch = "wasm32")]
-                    let running = self.recorded_window_read_name();
+                    let running = self.recorded_window_read_name().or_else(|| surfaceui::recorded_running_name(self));
                     if let Some(tool) = running {
                         return Err(crate::i18n::fmt(
                             "{tool} is still running: wait for it, or cancel it, before stopping recording.",

@@ -94,7 +94,6 @@ impl Reads {
     /// Called before a request is queued: those waiting when it was pressed are left now.
     fn leave_cancelled(&mut self) {
         if let Some(job) = &mut self.job
-            && job.gone.is_none()
             && job.cancel_waiting
             && job.control.is_cancelled()
         {
@@ -227,6 +226,18 @@ struct ReadJob {
     /// import itself starts ([`scan`]).
     #[cfg(not(target_arch = "wasm32"))]
     scan: Option<crate::Slot<Result<rustgis_engine::cmd::qgis::ImportScan, String>>>,
+}
+
+impl ReadJob {
+    /// What it was for went: it is cancelled. What waits goes on, unless the status bar's Cancel
+    /// was pressed before.
+    fn leave(&mut self, why: Gone) {
+        if !self.control.is_cancelled() {
+            self.cancel_waiting = false;
+        }
+        self.control.cancel();
+        self.gone = Some(why);
+    }
 }
 
 /// Runs Add Data, Load All, Repair/Reload Data, Convert To Annotation, archive reload/repair, model/script
@@ -524,8 +535,7 @@ fn run_presented(
 /// way is cancelled and those waiting are left, each said, so the last asked for opens.
 fn supersede_opens(app: &mut RustGisApp) {
     if let Some(job) = app.reads.job.as_mut().filter(|job| job.asked.command == "project.open" && job.gone.is_none()) {
-        job.control.cancel();
-        job.gone = Some(Gone::Superseded);
+        job.leave(Gone::Superseded);
     }
     let (opens, others): (VecDeque<Asked>, VecDeque<Asked>) =
         std::mem::take(&mut app.reads.waiting).into_iter().partition(|asked| asked.command == "project.open");
@@ -576,6 +586,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
         retried_overview: false,
         replaces: None,
     };
+    app.reads.leave_cancelled();
     if busy(app) {
         app.reads.waiting.push_back(asked);
     } else {
@@ -585,6 +596,22 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
             }
             Err(why) => not_run_asked(app, &asked, why.to_string()),
         }
+    }
+}
+
+/// Leaves every read still waiting, for the status bar's Cancel on the one that ran.
+fn leave_waiting(app: &mut RustGisApp) {
+    let waiting = std::mem::take(&mut app.reads.waiting);
+    let n = waiting.len();
+    let left_too = match n {
+        1 => tl!("The one waiting after it was left too").to_string(),
+        _ => crate::i18n::fmt("The {n} waiting after it were left too", &[("n", &n.to_string())]),
+    };
+    if n > 0 {
+        app.session.notify(left_too.clone(), false);
+    }
+    for asked in waiting {
+        not_run_asked(app, &asked, left_too.clone());
     }
 }
 
@@ -1042,8 +1069,7 @@ pub fn land(app: &mut RustGisApp) -> bool {
     // What it was for is gone: it is cancelled, and said with the rest below once it stops.
     let gone = app.reads.job.as_ref().filter(|j| j.gone.is_none()).and_then(|j| placed(app, &j.asked).err());
     if let (Some(why), Some(job)) = (gone, app.reads.job.as_mut()) {
-        job.control.cancel();
-        job.gone = Some(why);
+        job.leave(why);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if scanned(app) {
@@ -1058,8 +1084,14 @@ pub fn land(app: &mut RustGisApp) -> bool {
         if job.asked.command == "project.open" && job.gone.is_none() {
             crate::graphicformat::commit_drafts(app);
         }
+        let waiting_left = job.cancel_waiting && job.control.is_cancelled();
         match (job.gone, placed(app, &job.asked)) {
-            (Some(why), _) | (None, Err(why)) => leave(app, &mut left, &job.asked, why),
+            (Some(why), _) | (None, Err(why)) => {
+                leave(app, &mut left, &job.asked, why);
+                if waiting_left {
+                    leave_waiting(app);
+                }
+            }
             (None, Ok(p)) => {
                 if job.control.is_cancelled() {
                     // Cancelled even after reading: add nothing. Only queue-wide cancellation also drops waiting reads.
@@ -1070,19 +1102,8 @@ pub fn land(app: &mut RustGisApp) -> bool {
                     };
                     app.session.notify(said.clone(), false);
                     not_run_asked(app, &job.asked, said);
-                    if job.cancel_waiting {
-                        let waiting = std::mem::take(&mut app.reads.waiting);
-                        let n = waiting.len();
-                        let left_too = match n {
-                            1 => tl!("The one waiting after it was left too").to_string(),
-                            _ => crate::i18n::fmt("The {n} waiting after it were left too", &[("n", &n.to_string())]),
-                        };
-                        if n > 0 {
-                            app.session.notify(left_too.clone(), false);
-                        }
-                        for asked in waiting {
-                            not_run_asked(app, &asked, left_too.clone());
-                        }
+                    if waiting_left {
+                        leave_waiting(app);
                     }
                 } else {
                     // What its file held as its read started is what this reload acknowledges.
@@ -4975,6 +4996,46 @@ mod tests {
             assert!(!app.session.map().layer(id).unwrap().is_streamed(), "{:?}", app.session.notices);
         }
         assert_eq!(commands(&app)[before..], ["layer.loadAll", "layer.loadAll"]);
+
+        // So it does when the layer of the run goes after it.
+        for asked_after in [false, true] {
+            let layers = [add(&mut app), add(&mut app)];
+            for id in layers {
+                run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap();
+            }
+            app.reads.cancel_for_tests();
+            app.reads.job.as_mut().unwrap().leave(Gone::Layer);
+            if asked_after {
+                assert_eq!(run(&mut app, "layer.loadAll", json!({"layer": layers[1]})).unwrap()["waiting"], 1);
+            }
+            landed(&mut app, 60);
+            assert_eq!(!app.session.map().layer(layers[1]).unwrap().is_streamed(), asked_after);
+        }
+    }
+
+    /// Nor does it leave what an agent asks after it.
+    #[test]
+    fn a_relay_read_asked_after_cancel_runs() {
+        use std::io::{BufRead, BufReader};
+        let _turn = crate::fetching::turn();
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("first.csv");
+        std::fs::write(&csv, "name,x,y\nA,8,47\n").unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        for _ in 0..2 {
+            run(&mut app, "layer.addData", json!({"path": csv})).unwrap();
+        }
+        app.reads.cancel_for_tests();
+        let p = json!({"expression": {"result": "0", "values": {"0": {"constantValue": 1}}}});
+        let (relay, _grant, client, ahead) = paused_relay(&mut app, relay_command(1, "ee.add", p));
+        admitted(&mut app, ahead, relay.clone());
+        landed(&mut app, 60);
+        assert!(app.session.map().layers.is_empty(), "the two before it were cancelled");
+        let mut text = String::new();
+        BufReader::new(client).read_line(&mut text).unwrap();
+        assert!(text.contains("sign in to Earth Engine first"), "{text}");
+        relay.stop();
     }
 
     /// Stopping Record Task (`ui.taskRecord`) is blocked while a recorded mutating readjob is

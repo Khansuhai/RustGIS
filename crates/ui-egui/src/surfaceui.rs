@@ -35,6 +35,13 @@ impl Drop for Pending {
 pub(crate) fn busy(app: &RustGisApp) -> bool {
     !app.surface_reads.pending.is_empty()
 }
+/// The name of a surface edit asked in the active recording and still to land. One cancelled
+/// won't add its step.
+pub(crate) fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
+    let current = app.current_recording_gen()?;
+    let records = |p: &Pending| p.recording == Some(current) && !p.control.is_cancelled();
+    app.surface_reads.pending.iter().any(records).then_some("Read Surface Elevation")
+}
 pub(crate) fn start(app: &mut RustGisApp, command: &'static str, params: Value) -> Result<Value, String> {
     start_inner(app, command, params, None)
 }
@@ -204,12 +211,18 @@ mod tests {
         start(&mut app, "edit.addPoint", add(10.005)).unwrap();
         app.run("ui.taskRecord", json!({})).unwrap();
         start(&mut app, "edit.addPoint", add(10.015)).unwrap();
+        // Stop Recording waits for the second, by this name.
+        assert_eq!(recorded_running_name(&app), Some("Read Surface Elevation"));
         assert!(follow(&mut app), "the second is still to land");
         assert!(app.ws.recording.as_ref().unwrap().is_empty(), "the first was asked before");
         assert!(!follow(&mut app));
         assert_eq!(app.session.map().layer(target).unwrap().dataset.features.len(), 2);
         let steps = app.ws.recording.as_ref().unwrap();
         assert_eq!(steps.iter().map(|s| s.params["x"].as_f64()).collect::<Vec<_>>(), [Some(10.015)]);
+        // Not for one cancelled, which adds no step.
+        start(&mut app, "edit.addPoint", add(10.005)).unwrap();
+        app.surface_reads.pending[0].control.cancel();
+        assert_eq!(recorded_running_name(&app), None);
     }
 
     #[test]
