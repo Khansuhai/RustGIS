@@ -5009,7 +5009,7 @@ mod tests {
                 assert_eq!(run(&mut app, "layer.loadAll", json!({"layer": layers[1]})).unwrap()["waiting"], 1);
             }
             landed(&mut app, 60);
-            assert_eq!(!app.session.map().layer(layers[1]).unwrap().is_streamed(), asked_after);
+            assert_eq!(app.session.map().layer(layers[1]).unwrap().is_streamed(), !asked_after);
         }
     }
 
