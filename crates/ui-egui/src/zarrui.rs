@@ -782,6 +782,7 @@ pub(crate) mod tests {
             let refused = connect(&mut app, other.into()).unwrap_err();
             assert!(refused.contains("still downloading"), "{refused}");
             assert_eq!(app.run("ui.addZarr", json!({"address": other})).unwrap_err(), refused);
+            assert_eq!(app.ui.zarr.error.take(), Some(refused.clone()), "the dialog it opened says so too");
             assert_eq!(connect_within(&mut app, other.into(), Some("Forecast".into()), true).unwrap_err(), refused);
             let st = &mut app.ui.zarr;
             assert!(matches!(st.phase, Phase::Read(_)) && st.store.is_some(), "{other}");
