@@ -7082,9 +7082,8 @@ impl RustGisApp {
                 match section.and_then(|s| analysispane::SECTIONS.iter().find(|x| x.0 == s)) {
                     Some((id, _)) => {
                         // Opening the same Similar, Network, Simulation, Data Engineering or Exploratory
-                        // Analysis section preserves its
-                        // pending/completed result, including when the pane was hidden while the
-                        // worker finished.
+                        // Analysis section preserves its pending/completed result, including when the pane
+                        // was hidden while the worker finished.
                         if !matches!(*id, "similar" | "network" | "simulation" | "profile" | "explore") || self.workflow.section != *id {
                             analysispane::forget_similar(&mut self.workflow);
                             analysispane::forget_route(&mut self.workflow);
