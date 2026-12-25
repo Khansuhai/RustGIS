@@ -288,8 +288,8 @@ fn a_zips_own_notices_reach_the_layer_picked() {
 type SaidByPick = [(Option<&'static str>, &'static [&'static str])];
 
 /// A layer picked from a GPX, KML or GeoRSS file says what it lost itself and what the file lost
-/// that no layer holds, and nothing the other layers lost: by its path, in a zip and as bytes
-/// (#5639). All the layers together say what they always did.
+/// that no layer holds, and nothing the other layers lost: by its path, in a zip, as bytes and
+/// as text (#5639). All the layers together say what they always did.
 #[test]
 fn a_layer_picked_says_its_own_losses() {
     let gpx = r#"<gpx><wpt lat="1" lon="2"><link href="x"/></wpt><wpt lat="x" lon="2"/>
@@ -383,6 +383,7 @@ fn a_layer_picked_says_its_own_losses() {
                 ("layer.addData", json!({"path": path})),
                 ("layer.addData", json!({"path": zip})),
                 ("layer.addDataBytes", json!({"fileName": file, "data": data})),
+                ("layer.addDataText", json!({"fileName": file, "text": text})),
             ] {
                 if let Some(l) = pick {
                     p["layer"] = json!(l);

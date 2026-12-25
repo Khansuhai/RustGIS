@@ -378,7 +378,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
         [POINTS, LINES, POLYGONS].into_iter().zip(&layers).filter(|(_, d)| !d.features.is_empty()).map(|(layer, _)| layer).collect();
     let mut out: Vec<(Dataset, ReadReport)> =
         layers.into_iter().filter(|d| !d.features.is_empty()).map(|d| (d, ReadReport::default())).collect();
-    lost.say(&given, out.iter_mut().map(|(_, report)| report), |lost, report| lost.say(&name, report));
+    lost.say(&given, out.iter_mut().map(|(_, report)| report), |losses, report| losses.say(&name, report));
     if out.is_empty() {
         return Err(DataError::Format(format!("{file_name}: no items with a place")));
     }

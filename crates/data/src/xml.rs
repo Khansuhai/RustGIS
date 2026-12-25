@@ -507,7 +507,8 @@ pub(crate) fn left_out_list(left_out: &LeftOut) -> String {
         })
         .collect();
     if left_out.overflowed {
-        let at_least = by_count.len().saturating_sub(6).saturating_add(1);
+        // One kind past the cap was seen, and another layer may have tracked it.
+        let at_least = by_count.len().max(MAX_LEFT_OUT_KINDS + 1).saturating_sub(6);
         parts.push(format!("at least {at_least} more kinds (from first {} tracked)", by_count.len()));
     } else {
         let more = by_count.len().saturating_sub(6);
@@ -740,7 +741,7 @@ mod tests {
     #[test]
     fn a_loss_is_said_by_its_layers() {
         let mut lost = LossesByLayer::<Count>::default();
-        for (layers, name) in [(1, "first"), (1 | 2, "shared"), (4, "not_given"), (0, "none")] {
+        for (layers, name) in [(1, "first"), (2, "second"), (1 | 2, "shared"), (4, "not_given"), (0, "none")] {
             lost.of(layers).0.add("item", name, 1);
         }
         let say = |lost: &Count, report: &mut ReadReport| report.messages.push(left_out_list(&lost.0));
@@ -748,9 +749,11 @@ mod tests {
         let mut reports = [ReadReport::default(), ReadReport::default()];
         lost.say(&[1, 2], reports.iter_mut(), say);
         let alone = reports.each_ref().map(|r| texts(r.alone.as_ref().unwrap()));
-        let shared = "none on 1 item, not_given on 1 item, shared on 1 item";
-        assert_eq!(alone, [vec![format!("first on 1 item, {shared}")], vec![shared.to_string()]]);
-        assert_eq!(texts(&reports[0]), alone[0], "the file's, on its first layer");
+        let unplaced = "none on 1 item, not_given on 1 item";
+        assert_eq!(alone[0], [format!("first on 1 item, {unplaced}, shared on 1 item")]);
+        assert_eq!(alone[1], [format!("{unplaced}, second on 1 item, shared on 1 item")]);
+        let whole = format!("first on 1 item, {unplaced}, second on 1 item, shared on 1 item");
+        assert_eq!(texts(&reports[0]), [whole], "the file's, on its first layer");
         assert!(texts(&reports[1]).is_empty());
     }
 
@@ -765,6 +768,11 @@ mod tests {
         let whole = left_out_list(&lost.sum(|_| true).0);
         assert!(whole.starts_with("elev on 2 items, "), "{whole}");
         assert!(whole.ends_with(&format!("{} more kinds", MAX_LEFT_OUT_KINDS + 1 - 6)), "{whole}");
+
+        // The kind the first layer had no room for may be the one the other layer tracked.
+        lost.of(1).0.add("item", "elev", 1);
+        let whole = left_out_list(&lost.sum(|_| true).0);
+        assert!(whole.contains(&format!("at least {} more kinds", MAX_LEFT_OUT_KINDS + 1 - 6)), "{whole}");
     }
 
     #[test]

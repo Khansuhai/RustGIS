@@ -303,7 +303,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
         out.push((ds, report));
         given.push(layer);
     }
-    lost.say(&given, out.iter_mut().map(|(_, report)| report), |lost, report| lost.say(&name, report));
+    lost.say(&given, out.iter_mut().map(|(_, report)| report), |losses, report| losses.say(&name, report));
     if out.is_empty() {
         return Err(DataError::Format(format!("{file_name}: no waypoints, routes or tracks")));
     }
