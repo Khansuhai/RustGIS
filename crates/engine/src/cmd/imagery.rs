@@ -3021,128 +3021,147 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                 .layer_by_name(pl)
                 .filter(|l| l.geometry_type() == GeometryType::Polygon)
                 .ok_or_else(|| format!("no polygon layer '{pl}'"))?;
-            let rows: Vec<usize> = match p.get("selectedOnly") {
+            if l.dataset.windowed {
+                return Err(format!("{pl}: load all its features first (Layers › Load All Features)"));
+            }
+            // The features clipped to: these, or every one.
+            let selection = match p.get("selectedOnly") {
                 Some(Value::Bool(true)) => {
                     if l.selection.is_empty() {
                         return Err(format!("{pl}: no features are selected"));
                     }
                     l.selection.clone()
                 }
-                Some(Value::Bool(false)) => (0..l.dataset.features.len()).collect(),
-                None | Some(Value::Null) => {
-                    // Backward-compatible default: if features are selected, clip to selection; otherwise clip all.
-                    if l.selection.is_empty() { (0..l.dataset.features.len()).collect() } else { l.selection.clone() }
-                }
+                Some(Value::Bool(false)) => Vec::new(),
+                // Backward-compatible default: if features are selected, clip to selection; otherwise clip all.
+                None | Some(Value::Null) => l.selection.clone(),
                 Some(_) => {
                     return Err("parameter 'selectedOnly' must be a boolean (true or false)".into());
                 }
             };
-            if rows.is_empty() {
+            if l.dataset.features.is_empty() {
                 return Err(format!("{pl}: has no features to clip by"));
             }
-            let mut query_notice = None;
-            let query = match rustgis_data::rows::Query::compile(l.definition_query.as_deref(), &l.dataset) {
-                Ok(query) => Some(query),
-                Err(e) => {
-                    use crate::notice_text::NoticeText;
-                    let detail = NoticeText::format("{layer}: {error}", [("layer", pl.to_string().into()), ("error", e.into())]);
-                    query_notice = NoticeText::unreadable_queries(1, vec![detail]);
-                    None
-                }
-            };
-            let env = rustgis_data::query::Env::default();
-            let mut hides_all = true;
-            let mut polygons: Vec<Vec<Vec<Coord>>> = Vec::new();
-            let mut failed_features = Vec::new();
-            // In the system the layer holds its coordinates in, converted onto the raster's grid
-            // (none of it when it is the raster's own).
-            let held = l.dataset.coord_crs();
-            for &row in &rows {
-                let Some(f) = l.dataset.features.row(row) else { continue };
-                if query.as_ref().is_some_and(|q| !q.matches(&l.dataset, row, &env)) {
-                    continue;
-                }
-                hides_all = false;
-                match f.geometry() {
-                    Some(Geometry::Polygon(polys)) => match rasterops::validated_polygon_parts(polys) {
-                        Ok(transformed) => {
-                            polygons.extend(transformed);
-                        }
-                        Err(e) => {
-                            failed_features.push((f.id(), e));
-                        }
-                    },
-                    _ => {
-                        failed_features
-                            .push((f.id(), rasterops::PolygonTransformError::InvalidExterior("missing or non-polygon geometry".into())));
-                    }
-                }
-            }
-            if hides_all {
-                return Err(format!("{pl}: its definition query hides every feature the tool would read"));
-            }
-            // What a run that fails had to say goes with its error.
-            let query_said = query_notice.as_ref().map(crate::notice_text::NoticeText::english);
-            let with_query = move |e: String| match &query_said {
-                Some(said) => format!("{e} ({said})"),
-                None => e,
-            };
-            if polygons.is_empty() {
-                if let Some((first_id, first_err)) = failed_features.first() {
-                    return Err(with_query(format!("{pl}: has no valid polygon geometries (feature {first_id}: {first_err})")));
-                }
-                return Err(with_query(format!("{pl}: has no valid polygon geometries")));
-            }
-            if !failed_features.is_empty() {
-                log::warn!("{pl}: {} feature(s) failed polygon validation during clipping", failed_features.len());
-            }
-            let (pl, skipped) = (pl.to_string(), failed_features.len());
+            // The layer's rows are shared, not copied: the pass over them runs on the work's thread.
+            let (ds, definition_query, pl) = (l.dataset.clone(), l.definition_query.clone(), pl.to_string());
             Ok(Box::new(move || {
-                let r = r.read()?;
-                let mut failed_parts = Vec::new();
-                let (cols, rows, mask) = rasterops::polygon_mask_in(&r, held, &polygons, &mut failed_parts)
-                    .map_err(|e| with_query(format!("{pl}: {e}")))?
-                    .ok_or_else(|| {
-                        with_query(format!(
-                            "no cell of {} falls inside {pl} ({} polygon part(s) failed raster projection)",
-                            r.name,
-                            failed_parts.len()
-                        ))
-                    })?;
-                let clipped = clip_window(&r, cols, rows, Some(&mask), None, out)?;
-                // Each a loss with its code: said as a notice once the clip is added, and kept in the
-                // answer's `messages` for a script.
-                let mut notes = Vec::new();
-                if skipped > 0 {
-                    notes.push(rustgis_data::loss::Note::loss(
-                        rustgis_data::loss::LossCode::DroppedFeature,
-                        format!("{pl}: skipped {skipped} feature(s) with invalid polygon geometry"),
-                    ));
-                }
-                if !failed_parts.is_empty() {
-                    notes.push(rustgis_data::loss::Note::loss(
+                // A query that can't be read isn't applied, as on the map and in the tools, and is said.
+                let mut query_notice = None;
+                let query = match rustgis_data::rows::Query::compile(definition_query.as_deref(), &ds) {
+                    Ok(query) => Some(query),
+                    Err(e) => {
+                        use crate::notice_text::NoticeText;
+                        let detail = NoticeText::format("{layer}: {error}", [("layer", pl.clone().into()), ("error", e.into())]);
+                        query_notice = NoticeText::unreadable_queries(1, vec![detail]);
+                        None
+                    }
+                };
+                // What a run that fails had to say goes with its error.
+                let query_said = query_notice.as_ref().map(crate::notice_text::NoticeText::english);
+                let made = (|| -> Result<super::workflows::Made, String> {
+                    let env = rustgis_data::query::Env::default();
+                    let rows: Box<dyn Iterator<Item = usize>> =
+                        if selection.is_empty() { Box::new(0..ds.features.len()) } else { Box::new(selection.into_iter()) };
+                    let mut polygons: Vec<Vec<Vec<Coord>>> = Vec::new();
+                    let mut failed_features = Vec::new();
+                    let mut hidden = false;
+                    for (k, row) in rows.enumerate() {
+                        // Each matched, checked and copied: Cancel is looked at every few thousand.
+                        if k % 4096 == 0 {
+                            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                        }
+                        let Some(f) = ds.features.row(row) else { continue };
+                        if query.as_ref().is_some_and(|q| !q.matches(&ds, row, &env)) {
+                            hidden = true;
+                            continue;
+                        }
+                        match f.geometry() {
+                            Some(Geometry::Polygon(polys)) => match rasterops::validated_polygon_parts(polys) {
+                                Ok(transformed) => {
+                                    polygons.extend(transformed);
+                                }
+                                Err(e) => {
+                                    failed_features.push((f.id(), e));
+                                }
+                            },
+                            _ => {
+                                failed_features.push((
+                                    f.id(),
+                                    rasterops::PolygonTransformError::InvalidExterior("missing or non-polygon geometry".into()),
+                                ));
+                            }
+                        }
+                    }
+                    if hidden && polygons.is_empty() && failed_features.is_empty() {
+                        return Err(format!("{pl}: its definition query hides every feature the tool would read"));
+                    }
+                    if polygons.is_empty() {
+                        if let Some((first_id, first_err)) = failed_features.first() {
+                            return Err(format!("{pl}: has no valid polygon geometries (feature {first_id}: {first_err})"));
+                        }
+                        return Err(format!("{pl}: has no valid polygon geometries"));
+                    }
+                    let skipped = failed_features.len();
+                    if skipped > 0 {
+                        log::warn!("{pl}: {skipped} feature(s) failed polygon validation during clipping");
+                    }
+                    // In the system the layer holds its coordinates in, converted onto the raster's grid
+                    // (none of it when it is the raster's own).
+                    let held = ds.coord_crs();
+                    drop(ds);
+                    let r = r.read()?;
+                    let mut failed_parts = Vec::new();
+                    let (cols, rows, mask) = rasterops::polygon_mask_in(&r, held, &polygons, &mut failed_parts)
+                        .map_err(|e| format!("{pl}: {e}"))?
+                        .ok_or_else(|| {
+                            format!(
+                                "no cell of {} falls inside {pl} ({} polygon part(s) failed raster projection)",
+                                r.name,
+                                failed_parts.len()
+                            )
+                        })?;
+                    let clipped = clip_window(&r, cols, rows, Some(&mask), None, out)?;
+                    // Each a loss with its code: said as a notice once the clip is added, and kept in the
+                    // answer's `messages` for a script.
+                    let mut notes = Vec::new();
+                    if skipped > 0 {
+                        notes.push(rustgis_data::loss::Note::loss(
+                            rustgis_data::loss::LossCode::DroppedFeature,
+                            format!("{pl}: skipped {skipped} feature(s) with invalid polygon geometry"),
+                        ));
+                    }
+                    if !failed_parts.is_empty() {
+                        notes.push(rustgis_data::loss::Note::loss(
                         rustgis_data::loss::LossCode::DroppedGeometry,
                         format!(
                             "{pl}: skipped {} polygon part(s) that could not be projected onto the raster grid; valid parts were retained",
                             failed_parts.len()
                         ),
                     ));
-                }
-                // The query's is said on its own: its text is translated where it is shown.
-                let messages: Vec<String> =
-                    query_notice.iter().map(crate::notice_text::NoticeText::english).chain(notes.iter().map(|n| n.text.clone())).collect();
-                let extra = (!messages.is_empty()).then(|| json!({"messages": messages}));
-                let then: Option<super::workflows::Then> = (!messages.is_empty()).then(|| {
-                    Box::new(move |s: &mut Session, _: &mut Value| {
-                        if let Some(notice) = query_notice {
-                            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
-                        }
-                        for note in notes {
-                            s.say(note);
-                        }
-                    }) as super::workflows::Then
-                });
-                super::workflows::made_then(clipped, extra, then)
+                    }
+                    // The query's is said on its own: its text is translated where it is shown.
+                    let messages: Vec<String> = query_notice
+                        .iter()
+                        .map(crate::notice_text::NoticeText::english)
+                        .chain(notes.iter().map(|n| n.text.clone()))
+                        .collect();
+                    let extra = (!messages.is_empty()).then(|| json!({"messages": messages}));
+                    let then: Option<super::workflows::Then> = (!messages.is_empty()).then(|| {
+                        Box::new(move |s: &mut Session, _: &mut Value| {
+                            if let Some(notice) = query_notice {
+                                s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+                            }
+                            for note in notes {
+                                s.say(note);
+                            }
+                        }) as super::workflows::Then
+                    });
+                    super::workflows::made_then(clipped, extra, then)
+                })();
+                made.map_err(|e| match query_said {
+                    Some(said) => format!("{e} ({said})"),
+                    None => e,
+                })
             }))
         }
         "clip" => {

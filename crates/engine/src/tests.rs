@@ -36691,6 +36691,16 @@ fn a_raster_is_not_clipped_to_polygons_a_definition_query_hides() {
     // A run that then fails says it with its error.
     let e = clip(&[(100.0, "clay")], Some("no_such_field = 1"), &[], None).unwrap_err();
     assert!(e.contains("no cell of dem") && e.contains("reading without that query: plots: "), "{e}");
+    // A streamed layer holds a part of its rows, which its query and selection aren't of.
+    let mut s = world();
+    let mut part = Dataset::new("part", GeometryType::Polygon, vec![]);
+    part.windowed = true;
+    let dem = Raster::new("dem", 1, 1, vec![vec![0.0]], grid, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let bytes = geotiff::write(&dem, 0).unwrap();
+    crate::cmd::raster::add_raster(&mut s, "dem", rustgis_map::RasterLayer::from_bytes(dem, "dem.tif".to_string(), bytes)).unwrap();
+    crate::cmd::layer::add_dataset(&mut s, part);
+    let e = s.run("raster.process", &json!({"layer": "dem", "operation": "clip", "polygon": "part"})).unwrap_err();
+    assert!(e.contains("part: load all its features first"), "{e}");
 }
 
 /// Model Designer graphs: validated, run in flow order, intermediate results dropped, outputs named.
