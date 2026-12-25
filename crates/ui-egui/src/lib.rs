@@ -5310,6 +5310,7 @@ impl RustGisApp {
         crate::analysispane::forget_similar(&mut self.workflow);
         crate::analysispane::forget_route(&mut self.workflow);
         crate::analysispane::forget_simulation(&mut self.workflow);
+        crate::analysispane::forget_rows(&mut self.workflow);
         (self.workflow.result, self.workflow.error) = (None, None);
         self.ws.task_edit = None;
         self.ws.task_step = 0;
@@ -5584,6 +5585,10 @@ impl RustGisApp {
             }
             if id == "data.similar" {
                 return readjob::run(self, "data.similar", params);
+            }
+            // Profiling or exploring a layer goes over every row of its fields (#5768).
+            if let Some(command) = ["data.profile", "data.explore"].into_iter().find(|command| *command == id) {
+                return readjob::run(self, command, params);
             }
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
@@ -7071,10 +7076,11 @@ impl RustGisApp {
                 self.workflow.pick = None;
                 match section.and_then(|s| analysispane::SECTIONS.iter().find(|x| x.0 == s)) {
                     Some((id, _)) => {
-                        // Opening the same Similar, Network or Simulation section preserves its
+                        // Opening the same Similar, Network, Simulation, Data Engineering or Exploratory
+                        // Analysis section preserves its
                         // pending/completed result, including when the pane was hidden while the
                         // worker finished.
-                        if !matches!(*id, "similar" | "network" | "simulation") || self.workflow.section != *id {
+                        if !matches!(*id, "similar" | "network" | "simulation" | "profile" | "explore") || self.workflow.section != *id {
                             analysispane::forget_similar(&mut self.workflow);
                             analysispane::forget_route(&mut self.workflow);
                             self.workflow.result = None;

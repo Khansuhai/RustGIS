@@ -151,6 +151,10 @@ pub struct Workflow {
     /// shown there.
     #[cfg(not(target_arch = "wasm32"))]
     simulate_request: (u64, bool),
+    /// The latest run of the Data Engineering or Exploratory Analysis section, and while it is
+    /// still going its command: only its answer may be shown there.
+    #[cfg(not(target_arch = "wasm32"))]
+    rows_request: (u64, Option<&'static str>),
     /// The Georeference section's latest attempt (Check Fit, Compare All or Apply, a refused one too):
     /// only its answer may be shown there.
     #[cfg(not(target_arch = "wasm32"))]
@@ -262,6 +266,17 @@ pub(crate) fn forget_similar(workflow: &mut Workflow) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         workflow.similar_request = None;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = workflow;
+}
+
+/// Leaves a profile or an exploration under way to itself: how it ends isn't shown in a project
+/// opened since, nor in another section.
+pub(crate) fn forget_rows(workflow: &mut Workflow) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        workflow.rows_request = (workflow.rows_request.0.wrapping_add(1), None);
     }
     #[cfg(target_arch = "wasm32")]
     let _ = workflow;
@@ -1712,7 +1727,8 @@ fn convert_layer(app: &mut RustGisApp) -> Result<(), String> {
 
 /// Runs a workflow's command: on the desktop the slow ones on a thread of their own
 /// ([`background`]), Line Of Sight over a raster read in place once its file is read on one
-/// (#4597), Simulation once its points are made on one (#5622), the rest here.
+/// (#4597), Simulation once its points are made on one (#5622), a profile or an exploration once the
+/// layer's rows are read on one (#5768), the rest here.
 fn run(app: &mut RustGisApp, id: &str, p: Value) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((command, name)) = background(id) {
@@ -1738,6 +1754,15 @@ fn run(app: &mut RustGisApp, id: &str, p: Value) {
         (app.workflow.result, app.workflow.error) = (None, None);
         // As above: the section hears how it went as it lands.
         let _ = crate::readjob::run_workflow_simulation(app, p, request);
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(command) = ["data.profile", "data.explore"].into_iter().find(|command| *command == id) {
+        let request = app.workflow.rows_request.0.wrapping_add(1);
+        app.workflow.rows_request = (request, Some(command));
+        (app.workflow.result, app.workflow.error) = (None, None);
+        // As above.
+        let _ = crate::readjob::run_workflow_rows(app, command, p, request);
         return;
     }
     run_now(app, id, p);
@@ -1845,6 +1870,28 @@ pub(crate) fn simulation_ran(app: &mut RustGisApp, request: u64, landed: crate::
     };
     (app.workflow.result, app.workflow.error) = match ran {
         Ok(made) => (Some(made), None),
+        Err(why) => (None, Some(why)),
+    };
+}
+
+/// Shows how the `command` run numbered `request` (a profile or an exploration of a layer) went as it
+/// lands, while its section is open and has run no other since. It changes no layer, so the map isn't
+/// drawn again.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn rows_ran(app: &mut RustGisApp, command: &str, request: u64, landed: crate::Landed) {
+    if app.workflow.rows_request.0 != request {
+        return;
+    }
+    app.workflow.rows_request.1 = None;
+    if app.workflow.section != (if command == "data.profile" { "profile" } else { "explore" }) {
+        return;
+    }
+    let ran = match landed {
+        crate::Landed::Ran(ran) => ran,
+        crate::Landed::NotRun(why) => Err(why),
+    };
+    (app.workflow.result, app.workflow.error) = match ran {
+        Ok(found) => (Some(found), None),
         Err(why) => (None, Some(why)),
     };
 }
@@ -2880,6 +2927,13 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let cmd = if app.workflow.section == "profile" { "data.profile" } else { "data.explore" };
             if ui.button(tl!("Run")).clicked() {
                 run(app, cmd, json!({"layer": app.workflow.layer}));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.workflow.rows_request.1 == Some(cmd) {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tl!("Running…"));
+                });
             }
         }
         "similar" => {
@@ -7098,6 +7152,50 @@ mod tests {
         app.run("project.new", json!({})).unwrap();
         landed(&mut app);
         assert_eq!((app.workflow.simulate_request.1, &app.workflow.result, &app.workflow.error), (false, &None, &None));
+    }
+
+    /// Data Engineering and Exploratory Analysis read the layer's rows on a thread of their own
+    /// (#5768): the section says Running… and shows the latest run's answer as it lands, none of
+    /// another section's or another project's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_profile_and_an_exploration_from_the_pane_run_off_the_window() {
+        let landed = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while crate::readjob::land(app) {
+                assert!(std::time::Instant::now() < end, "the rows were never read");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the read to land
+            }
+        };
+        let asked = json!({"layer": "Cities"});
+        for (section, command, name) in
+            [("profile", "data.profile", "Data Engineering"), ("explore", "data.explore", "Exploratory Analysis")]
+        {
+            let mut app = RustGisApp::with_sample();
+            let here = app.session.run(command, &asked).unwrap();
+            app.reads_off_frame = true;
+            app.workflow.section = section;
+            run(&mut app, command, asked.clone());
+            assert_eq!(crate::readjob::under_way(&app), Some(name));
+            assert!(app.workflow.rows_request.1 == Some(command) && app.workflow.result.is_none(), "it says Running…");
+            landed(&mut app);
+            assert_eq!((app.workflow.rows_request.1, &app.workflow.result), (None, &Some(here)));
+
+            // Run by its id, such as by a shortcut, it goes there too.
+            assert_eq!(app.run(command, asked.clone()).unwrap()["started"], name);
+            landed(&mut app);
+
+            // Another section, or another project, opened meanwhile shows nothing of it.
+            run(&mut app, command, asked.clone());
+            app.workflow.section = "similar";
+            landed(&mut app);
+            assert_eq!((app.workflow.rows_request.1, &app.workflow.result, &app.workflow.error), (None, &None, &None));
+            app.workflow.section = section;
+            run(&mut app, command, asked.clone());
+            app.run("project.new", json!({})).unwrap();
+            landed(&mut app);
+            assert_eq!((app.workflow.rows_request.1, &app.workflow.result, &app.workflow.error), (None, &None, &None));
+        }
     }
 
     /// A Script pane run works its tools out on a thread of its own: the results say Running…
