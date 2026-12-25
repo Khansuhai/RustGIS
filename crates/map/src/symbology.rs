@@ -2605,9 +2605,13 @@ impl Renderer {
                     let size = crate::symbol_by::scaled_size(v, *min, *max, *min_size, *max_size, crate::symbol_by::SizeScaling::Area);
                     LegendEntry { sized: true, ..LegendEntry::plain(fmt_num(v), Symbol { size, ..*base }) }
                 };
+                let (low, high) = if max < min { (*max, *min) } else { (*min, *max) };
                 // Without a range `scaled_size` can use, every feature is drawn at one size: one row (#5809).
                 if max > min && (max - min).is_finite() {
                     vec![row(*min), row(min + (max - min) / 2.0), row(*max)]
+                } else if low < high {
+                    // Ends an imported style has the wrong way round, or too far apart: the size is all of theirs.
+                    vec![LegendEntry { label: range_label(low, high), ..row(low) }]
                 } else {
                     vec![row(*min)]
                 }
@@ -5079,6 +5083,14 @@ mod tests {
             assert_eq!(sizes(min, max), [middle], "{min} to {max}");
         }
         assert_eq!(sizes(1.0e308, 1.5e308), [4.0, middle, 28.0]);
+        // Its label gives both ends when they differ: every value between them has that size too.
+        let label = |min: f64, max: f64| {
+            let base = Symbol::default_for(GeometryType::Point, 0);
+            let r = Renderer::Proportional { field: "v".into(), base, min_size: 4.0, max_size: 28.0, min, max };
+            r.legend().first().map(|e| e.label.clone())
+        };
+        assert_eq!(label(5.0, 5.0), Some("5".into()));
+        assert_eq!(label(100.0, 0.0), Some(range_label(0.0, 100.0)));
     }
 
     /// The redactor reads `<Null>` as a body's start and cuts the notice there (#4220), so the
