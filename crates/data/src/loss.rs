@@ -152,8 +152,8 @@ loss_codes! {
     DroppedRecordedStep => (
         "dropped.recorded-step",
         Dropped,
-        "A recorded task was made without the step of a tool that was still running when the recording stopped.",
-        "Add the tool to the task as a step by hand, or record it again and stop the recording once the tool has ended.",
+        "A recording stopped while a tool started in it was still running, so the tool's step was left out. When that was its only step, no task was made.",
+        "Add the tool to the task as a step by hand. With no task made, record again and stop the recording once the tool has ended.",
     ),
     DroppedSourceDetails => (
         "dropped.source-details",

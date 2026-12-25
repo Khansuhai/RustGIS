@@ -457,11 +457,11 @@ A session script leaves out commands, or has them only as comments: the session 
 
 ### `dropped.recorded-step` { #dropped.recorded-step }
 
-A recorded task was made without the step of a tool that was still running when the recording stopped.
+A recording stopped while a tool started in it was still running, so the tool's step was left out. When that was its only step, no task was made.
 
 **Where you see it:** Stop Recording in the browser, while a GeoLibre tool started in the recording runs. Such a tool can't be cancelled there, so the recording doesn't wait for it.
 
-**What to do:** Add the tool to the task as a step by hand, or record it again and stop the recording once the tool has ended.
+**What to do:** Add the tool to the task as a step by hand. With no task made, record again and stop the recording once the tool has ended.
 
 ### `dropped.source-details` { #dropped.source-details }
 
