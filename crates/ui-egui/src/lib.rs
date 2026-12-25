@@ -6344,19 +6344,19 @@ impl RustGisApp {
     }
 
     /// The name of a tool or workflow running in the background that will add a step to the active
-    /// recording when it lands. A cancelled one won't.
+    /// recording when it lands. A cancelled one won't. A GeoLibre run in the browser is left out:
+    /// it has no Cancel, so one that never answers would keep the recording from stopping.
     fn recorded_tool_run_name(&self) -> Option<&'static str> {
         let current = self.current_recording_gen()?;
         let name = |tool: &'static str| rustgis_engine::analysis::tool(tool).map_or(tool, |t| t.name);
         let own = |recording: Option<u64>| recording == Some(current);
         let plugin = self.gp.plugin_run.as_ref().filter(|job| own(job.recording) && !job.control.is_cancelled()).map(|job| name(job.tool));
-        let web = self.gp.web_run.as_ref().filter(|(.., recording)| own(*recording)).map(|(_, tool, ..)| name(tool));
         #[cfg(not(target_arch = "wasm32"))]
         let here = (self.gp.tool_run.as_ref().filter(|job| own(job.recording) && !job.control.is_cancelled()).map(|job| name(job.tool)))
             .or_else(|| self.workflow.job.as_ref().and_then(|job| job.recorded_name(self)));
         #[cfg(target_arch = "wasm32")]
         let here = None;
-        here.or(plugin).or(web)
+        here.or(plugin)
     }
 
     /// A DuckDB file named by `key` in a recorded step, as the full path the layer keeps. A

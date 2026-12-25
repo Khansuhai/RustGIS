@@ -12503,6 +12503,46 @@ pub(crate) mod tests {
         assert_eq!(app.run("ui.taskRecord", json!({"name": "Buffers"})).unwrap()["recording"], false);
     }
 
+    /// A plugin's tool likewise.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_plugin_tool_goes_only_to_the_recording_it_was_started_in() {
+        use rustgis_engine::plugins;
+        let _turn = crate::fetching::turn();
+        let id = "ui-recorded-tool";
+        plugins::load(plugins::Package::from_zip(&plugins::testing::package(id, &[])).unwrap(), "test").unwrap();
+        let mut app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        let start = |app: &mut RustGisApp| {
+            start_plugin_run(app, "plugin:ui-recorded-tool/m", &json!({"input": "Cities"}), &ctx);
+            assert!(app.gp.plugin_run.is_some(), "{:?}", app.gp.last);
+        };
+        let land = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while app.gp.plugin_run.is_some() {
+                assert!(std::time::Instant::now() < end, "the run never landed");
+                std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the plugin's tool lands
+                poll_plugin_run(app, &ctx);
+            }
+            assert!(!matches!(app.gp.last, Some((false, _))), "{:?}", app.gp.last);
+        };
+        start(&mut app);
+        app.run("ui.taskRecord", json!({})).unwrap();
+        land(&mut app);
+        assert!(app.ws.recording.as_ref().unwrap().is_empty(), "it was started before");
+
+        start(&mut app);
+        let waits = app.run("ui.taskRecord", json!({"name": "Early"})).unwrap_err();
+        assert!(waits.starts_with("Make Points is still running"), "{waits}");
+        land(&mut app);
+        assert_eq!(app.ws.recording.as_ref().unwrap().len(), 1);
+        // A cancelled one is not waited for.
+        start(&mut app);
+        app.gp.plugin_run.as_ref().unwrap().control.cancel();
+        assert_eq!(app.run("ui.taskRecord", json!({"name": "Points"})).unwrap()["recording"], false);
+        plugins::unload(id);
+    }
+
     /// The tool running stays in view, with its Cancel button, when the pane goes back to the
     /// list of tools.
     #[cfg(not(target_arch = "wasm32"))]
