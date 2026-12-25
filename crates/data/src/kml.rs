@@ -941,7 +941,7 @@ impl Reader {
         for (kind, lost) in BITS.into_iter().zip(&losses) {
             self.lost.of(kind).geometry.add(lost);
         }
-        // A detail of a track is the lines layer's, one of the placemark every layer's it is in.
+        // A kept track's details are the lines layer's; the placemark's own, every layer's it is in.
         self.lost.of(BITS[1]).left_out.merge(&parts.left_out);
         let lost = self.lost.of(kept);
         count_elements(pm, "placemark", |c| PLACEMARK_DETAILS.contains(&local(c)) && holds_something(c), &mut lost.left_out);
