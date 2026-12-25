@@ -3524,7 +3524,7 @@ mod tests {
         control.cancel();
         let done = run.run(&control);
         rustgis_engine::cmd::gp::tool_complete(&mut app.session, id, done).unwrap();
-        app.finish_gp(id).unwrap_err();
+        app.finish_gp(id, None).unwrap_err();
         toast_new_notices(&mut app, 0.0);
         let toast = app.map.toasts.iter().find(|toast| toast.error).unwrap();
         assert_eq!(toast.title.as_deref(), Some("Couldn't run Buffer on Cities."));

@@ -3471,8 +3471,9 @@ pub struct GpForm {
     pub install_error: Option<String>,
     /// The browser's GeoLibre tools loading.
     pub web_load: Option<crate::Slot<Result<String, String>>>,
-    /// A tool running in the browser's GeoLibre runner: its run id, and where the result lands.
-    pub web_run: Option<(u64, &'static str, crate::Slot<rustgis_engine::cmd::gp::ExternalOutput>)>,
+    /// A tool running in the browser's GeoLibre runner: its run id, where the result lands, and the
+    /// recording it was started in.
+    pub web_run: Option<(u64, &'static str, crate::Slot<rustgis_engine::cmd::gp::ExternalOutput>, Option<u64>)>,
     /// A GeoLibre run a plugin command left to the app (the browser's, #3890), running in the
     /// browser's runner: what is kept of it, where its answer lands, and whether it was cancelled
     /// (its answer is then dropped; it holds the runner until it comes).
@@ -3517,6 +3518,8 @@ pub struct PluginJob {
     pub slot: crate::Slot<Result<rustgis_engine::analysis::ToolResult, String>>,
     /// Stops the run, and shows what it last logged.
     pub control: std::sync::Arc<rustgis_engine::plugins::tools::Control>,
+    /// The recording it was started in: its step goes to no other.
+    pub recording: Option<u64>,
 }
 
 /// A built-in tool running on a thread of its own.
@@ -3528,6 +3531,8 @@ pub struct ToolJob {
     pub slot: crate::Slot<rustgis_engine::cmd::gp::ToolDone>,
     /// Stops the run, and counts its progress.
     pub control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
+    /// The recording it was started in: its step goes to no other.
+    pub recording: Option<u64>,
 }
 
 /// Starts a built-in tool on a thread of its own; [`poll_tool_run`] applies what it made.
@@ -3548,7 +3553,7 @@ fn start_tool_run(app: &mut RustGisApp, tool: &'static str, params: &Value, ctx:
             });
             match spawned {
                 Ok(_) => {
-                    app.gp.tool_run = Some(ToolJob { id, tool, slot, control });
+                    app.gp.tool_run = Some(ToolJob { id, tool, slot, control, recording: app.current_recording_gen() });
                     app.gp.last = None;
                 }
                 Err(e) => {
@@ -3613,10 +3618,10 @@ pub fn poll_tool_run(app: &mut RustGisApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
         return;
     };
-    let (id, tool) = (job.id, job.tool);
+    let (id, tool, recording) = (job.id, job.tool, job.recording);
     app.gp.tool_run = None;
     let mark = app.session.notice_mark();
-    let r = rustgis_engine::cmd::gp::tool_complete(&mut app.session, id, done).and_then(|_| app.finish_gp(id));
+    let r = rustgis_engine::cmd::gp::tool_complete(&mut app.session, id, done).and_then(|_| app.finish_gp(id, recording));
     finished(app, tool, r, mark);
 }
 
@@ -3637,7 +3642,7 @@ fn start_plugin_run(app: &mut RustGisApp, tool: &'static str, params: &Value, ct
             });
             match spawned {
                 Ok(_) => {
-                    app.gp.plugin_run = Some(PluginJob { id, tool, slot, control });
+                    app.gp.plugin_run = Some(PluginJob { id, tool, slot, control, recording: app.current_recording_gen() });
                     app.gp.last = None;
                 }
                 Err(e) => {
@@ -3665,10 +3670,10 @@ pub fn poll_plugin_run(app: &mut RustGisApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         return;
     };
-    let (id, tool) = (job.id, job.tool);
+    let (id, tool, recording) = (job.id, job.tool, job.recording);
     app.gp.plugin_run = None;
     let mark = app.session.notice_mark();
-    let r = rustgis_engine::cmd::gp::plugin_complete(&mut app.session, id, result).and_then(|_| app.finish_gp(id));
+    let r = rustgis_engine::cmd::gp::plugin_complete(&mut app.session, id, result).and_then(|_| app.finish_gp(id, recording));
     finished(app, tool, r, mark);
 }
 
@@ -3743,10 +3748,12 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
             }
         }
     }
-    if let Some((id, tool, out)) = app.gp.web_run.as_ref().and_then(|(id, tool, slot)| take(slot).map(|o| (*id, *tool, o))) {
+    if let Some((id, tool, out, recording)) =
+        app.gp.web_run.as_ref().and_then(|(id, tool, slot, recording)| take(slot).map(|o| (*id, *tool, o, *recording)))
+    {
         app.gp.web_run = None;
         let mark = app.session.notice_mark();
-        let r = rustgis_engine::cmd::gp::external_complete(&mut app.session, id, out).and_then(|_| app.finish_gp(id));
+        let r = rustgis_engine::cmd::gp::external_complete(&mut app.session, id, out).and_then(|_| app.finish_gp(id, recording));
         finished(app, tool, r, mark);
     }
     // A GeoLibre run a plugin command left to the app (#3890): its answer handed back, after which
@@ -4646,7 +4653,7 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
                 if let Some(start) = &app.services.geolibre_run {
                     start(run, slot.clone());
                 }
-                app.gp.web_run = Some((id, spec.id, slot));
+                app.gp.web_run = Some((id, spec.id, slot, app.current_recording_gen()));
                 app.gp.last = None;
             }
             Err(e) => app.gp.last = Some((false, vec![e])),
@@ -12465,6 +12472,120 @@ pub(crate) mod tests {
         assert!(app.gp.last.is_none(), "not under the other tool's form");
     }
 
+    /// A tool started before Record Task leaves no step in the recording it lands in. One started
+    /// in it does, and Stop Recording waits for it (#5806).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_background_tool_goes_only_to_the_recording_it_was_started_in() {
+        let mut app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        let land = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while app.gp.tool_run.is_some() {
+                assert!(std::time::Instant::now() < end, "the run never landed");
+                std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the background tool lands
+                poll_tool_run(app, &ctx);
+            }
+            assert!(!matches!(app.gp.last, Some((false, _))), "{:?}", app.gp.last);
+        };
+        let buffer = |distance: u32| json!({"input": "Cities", "distance": distance});
+        start_tool_run(&mut app, "buffer", &buffer(10), &ctx);
+        app.run("ui.taskRecord", json!({})).unwrap();
+        land(&mut app);
+        assert!(app.ws.recording.as_ref().unwrap().is_empty(), "it was started before");
+
+        start_tool_run(&mut app, "buffer", &buffer(20), &ctx);
+        let waits = app.run("ui.taskRecord", json!({"name": "Early"})).unwrap_err();
+        assert!(waits.starts_with("Buffer is still running"), "{waits}");
+        land(&mut app);
+        let steps = app.ws.recording.as_ref().unwrap();
+        assert_eq!(steps.iter().map(|s| s.params["params"]["distance"].as_u64()).collect::<Vec<_>>(), [Some(20)]);
+        // A cancelled one is not waited for.
+        start_tool_run(&mut app, "buffer", &buffer(30), &ctx);
+        app.gp.tool_run.as_ref().unwrap().control.cancel();
+        assert_eq!(app.run("ui.taskRecord", json!({"name": "Buffers"})).unwrap()["recording"], false);
+    }
+
+    /// A plugin's tool likewise.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_plugin_tool_goes_only_to_the_recording_it_was_started_in() {
+        use rustgis_engine::plugins;
+        let _turn = crate::fetching::turn();
+        struct Unload(&'static str);
+        impl Drop for Unload {
+            fn drop(&mut self) {
+                plugins::unload(self.0);
+            }
+        }
+        let id = "ui-recorded-tool";
+        plugins::load(plugins::Package::from_zip(&plugins::testing::package(id, &[])).unwrap(), "test").unwrap();
+        let _unload = Unload(id);
+        let mut app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        let start = |app: &mut RustGisApp| {
+            start_plugin_run(app, "plugin:ui-recorded-tool/m", &json!({"input": "Cities"}), &ctx);
+            assert!(app.gp.plugin_run.is_some(), "{:?}", app.gp.last);
+        };
+        let ended = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while app.gp.plugin_run.is_some() {
+                assert!(std::time::Instant::now() < end, "the run never landed");
+                std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the plugin's tool lands
+                poll_plugin_run(app, &ctx);
+            }
+        };
+        let land = |app: &mut RustGisApp| {
+            ended(app);
+            assert!(!matches!(app.gp.last, Some((false, _))), "{:?}", app.gp.last);
+        };
+        start(&mut app);
+        app.run("ui.taskRecord", json!({})).unwrap();
+        land(&mut app);
+        assert!(app.ws.recording.as_ref().unwrap().is_empty(), "it was started before");
+
+        start(&mut app);
+        let waits = app.run("ui.taskRecord", json!({"name": "Early"})).unwrap_err();
+        assert!(waits.starts_with("Make Points is still running"), "{waits}");
+        land(&mut app);
+        assert_eq!(app.ws.recording.as_ref().unwrap().len(), 1);
+        // A cancelled one is not waited for.
+        start(&mut app);
+        app.gp.plugin_run.as_ref().unwrap().control.cancel();
+        assert_eq!(app.run("ui.taskRecord", json!({"name": "Points"})).unwrap()["recording"], false);
+        // It ends before the plugin is unloaded.
+        ended(&mut app);
+    }
+
+    /// A GeoLibre run in the browser has no Cancel: Stop Recording doesn't wait for one started in
+    /// the recording, and says that its step is left out. One started before has no step to lose.
+    #[test]
+    fn stop_recording_says_the_browser_run_it_leaves_out() {
+        use rustgis_engine::data::loss::LossCode;
+        for started_before in [true, false] {
+            let mut app = RustGisApp::with_sample();
+            app.run("ui.taskRecord", json!({})).unwrap();
+            let current = app.current_recording_gen();
+            assert!(current.is_some());
+            app.gp.web_run = Some((1, "buffer", crate::Slot::default(), current.filter(|_| !started_before)));
+            let left_out = |app: &RustGisApp, mark| {
+                let notices = app.session.notices_since(mark);
+                let mut losses = notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedRecordedStep));
+                losses.next().map(|n| n.text.clone())
+            };
+            // A name the task can't have: the recording goes on, so nothing is left out yet.
+            app.ws.recording = Some(vec![serde_json::from_value(json!({"title": "Undo", "command": "edit.undo"})).unwrap()]);
+            let mark = app.session.notice_mark();
+            app.run("ui.taskRecord", json!({"name": "n".repeat(201)})).unwrap_err();
+            assert!(app.ws.recording.is_some());
+            assert_eq!(left_out(&app, mark), None);
+            let mark = app.session.notice_mark();
+            assert_eq!(app.run("ui.taskRecord", json!({"name": "Buffers"})).unwrap()["recording"], false);
+            let text = "Buffer is still running, so the recording stopped without its step.";
+            assert_eq!(left_out(&app, mark), (!started_before).then(|| text.to_string()));
+        }
+    }
+
     /// The tool running stays in view, with its Cancel button, when the pane goes back to the
     /// list of tools.
     #[cfg(not(target_arch = "wasm32"))]
@@ -12474,7 +12595,8 @@ pub(crate) mod tests {
         let mut app = RustGisApp::with_sample();
         let run = rustgis_engine::cmd::gp::tool_start(&mut app.session, "buffer", &json!({"input": "Cities", "distance": 50})).unwrap();
         let control = rustgis_engine::analysis::control::Control::new();
-        app.gp.tool_run = Some(ToolJob { id: run.id, tool: run.tool, slot: crate::Slot::default(), control: control.clone() });
+        app.gp.tool_run =
+            Some(ToolJob { id: run.id, tool: run.tool, slot: crate::Slot::default(), control: control.clone(), recording: None });
         app.gp.tool = None;
         let mut fonts = false;
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(420.0, 1000.0)).build_ui_state(
@@ -12506,7 +12628,8 @@ pub(crate) mod tests {
         app.chrome = Some(noop);
         let run = rustgis_engine::cmd::gp::tool_start(&mut app.session, "checkGeometry", &json!({"input": "Cities"})).unwrap();
         let control = rustgis_engine::analysis::control::Control::stoppable();
-        app.gp.tool_run = Some(ToolJob { id: run.id, tool: run.tool, slot: crate::Slot::default(), control: control.clone() });
+        app.gp.tool_run =
+            Some(ToolJob { id: run.id, tool: run.tool, slot: crate::Slot::default(), control: control.clone(), recording: None });
         assert!(app.background_busy());
         let mut fonts = false;
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(420.0, 120.0)).build_ui_state(
@@ -12541,6 +12664,7 @@ pub(crate) mod tests {
             tool: "plugin.demo",
             slot: crate::Slot::default(),
             control: std::sync::Arc::new(rustgis_engine::plugins::tools::Control::default()),
+            recording: None,
         });
         let mark = app.session.notice_mark();
         let ctx = egui::Context::default();
@@ -16469,7 +16593,7 @@ mod install_completion_tests {
         assert!(!geolibre_runs_under_way(&app), "nothing runs");
         let run = rustgis_engine::cmd::gp::tool_start(&mut app.session, "buffer", &json!({"input": "Cities", "distance": 50})).unwrap();
         let control = rustgis_engine::analysis::control::Control::new();
-        app.gp.tool_run = Some(ToolJob { id: run.id, tool: run.tool, slot: crate::Slot::default(), control });
+        app.gp.tool_run = Some(ToolJob { id: run.id, tool: run.tool, slot: crate::Slot::default(), control, recording: None });
         assert!(geolibre_runs_under_way(&app), "a tool runs");
         app.gp.tool_run = None;
         // A script the Script pane runs off the frame (a table write), in the read queue.
@@ -16826,7 +16950,7 @@ mod install_completion_tests {
         let done = run.run(&control);
         let slot = crate::Slot::default();
         *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
-        app.gp.tool_run = Some(ToolJob { id: job_id, tool: "buffer", slot, control });
+        app.gp.tool_run = Some(ToolJob { id: job_id, tool: "buffer", slot, control, recording: None });
         let layers = app.session.map().layers.len();
         let preview_color = Rgba::rgb(11, 22, 33);
         let committed_color = Rgba::rgb(200, 50, 40);

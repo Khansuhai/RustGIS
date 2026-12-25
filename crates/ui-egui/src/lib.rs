@@ -1740,7 +1740,8 @@ pub struct UiState {
     pub(crate) recorded_url_requests: std::collections::HashMap<u64, u64>,
     /// Inherited recording owner (`Option<u64>`) while draining a queued `UrlRequest` in `logic()`.
     pub(crate) starting_recording_gen: Option<Option<u64>>,
-    /// The recording the layer read now landing was asked in (`readjob`): its step goes to no other.
+    /// The recording the read (`readjob`) or background tool now landing was asked in: its step goes
+    /// to no other.
     pub(crate) landing_read_recording: Option<Option<u64>>,
     /// Recording owner (`Option<u64>`) of the tracked `window_reads`/`table_reads` entry currently
     /// landing via `add_download`, checked by `record_step` (#5114).
@@ -6300,30 +6301,75 @@ impl RustGisApp {
         Some((name, shared))
     }
 
-    /// Applies the engine-held background tool owner, then records the completed operation.
-    pub(crate) fn finish_gp(&mut self, id: u64) -> rustgis_engine::CmdResult {
+    /// Applies the engine-held background tool owner, then records the completed operation in the
+    /// recording it was started in, if that is still the one open.
+    pub(crate) fn finish_gp(&mut self, id: u64, recording: Option<u64>) -> rustgis_engine::CmdResult {
         // A tool landing mid-drag records the committed colour in its Undo step, as any command
         // does: the drag preview is taken out first (#4604).
         panes::without_drag_previews(self, true, |app| {
             let result = app.session.finish_gp(id);
             if result.is_ok() {
-                app.record_step("gp.finish", &json!({"id":id}), None);
+                app.record_step_of(recording, "gp.finish", &json!({"id":id}));
             }
             result
         })
     }
 
     /// Applies a workflow's admitted raster completion, checked against the parameters it was
-    /// `admitted` with, and records its replayable command with its `params` as given.
+    /// `admitted` with, and records its replayable command with its `params` as given, in the
+    /// recording it was started in.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn finish_raster(&mut self, command: &str, id: u64, admitted: &Value, params: &Value) -> rustgis_engine::CmdResult {
+    pub(crate) fn finish_raster(
+        &mut self,
+        command: &str,
+        id: u64,
+        admitted: &Value,
+        params: &Value,
+        recording: Option<u64>,
+    ) -> rustgis_engine::CmdResult {
         let result = self.session.finish_raster(command, id, admitted);
         if result.is_ok() {
             let mut recorded = params.clone();
             recorded["ran"] = json!(id);
-            self.record_step(command, &recorded, None);
+            self.record_step_of(recording, command, &recorded);
         }
         result
+    }
+
+    /// [`Self::record_step`] for what was started in `recording` and lands now: it adds nothing to
+    /// another recording (#5806).
+    fn record_step_of(&mut self, recording: Option<u64>, id: &str, params: &Value) {
+        let outer = self.ui.landing_read_recording.replace(recording);
+        self.record_step(id, params, None);
+        self.ui.landing_read_recording = outer;
+    }
+
+    /// The name of a tool or workflow running in the background that will add a step to the active
+    /// recording when it lands. A cancelled one won't. A GeoLibre run in the browser is left to
+    /// [`Self::recorded_web_run_name`].
+    fn recorded_tool_run_name(&self) -> Option<&'static str> {
+        let current = self.current_recording_gen()?;
+        let name = Self::gp_tool_name;
+        let own = |recording: Option<u64>| recording == Some(current);
+        let plugin = self.gp.plugin_run.as_ref().filter(|job| own(job.recording) && !job.control.is_cancelled()).map(|job| name(job.tool));
+        #[cfg(not(target_arch = "wasm32"))]
+        let here = (self.gp.tool_run.as_ref().filter(|job| own(job.recording) && !job.control.is_cancelled()).map(|job| name(job.tool)))
+            .or_else(|| self.workflow.job.as_ref().and_then(|job| job.recorded_name(self)));
+        #[cfg(target_arch = "wasm32")]
+        let here = None;
+        here.or(plugin)
+    }
+
+    /// The name of a GeoLibre run in the browser started in the active recording. Stop Recording
+    /// doesn't wait for it: it has no Cancel, so one that never answers would keep the recording
+    /// from stopping.
+    fn recorded_web_run_name(&self) -> Option<&'static str> {
+        let current = self.current_recording_gen()?;
+        self.gp.web_run.as_ref().filter(|(.., recording)| *recording == Some(current)).map(|(_, tool, ..)| Self::gp_tool_name(tool))
+    }
+
+    fn gp_tool_name(tool: &'static str) -> &'static str {
+        rustgis_engine::analysis::tool(tool).map_or(tool, |t| t.name)
     }
 
     /// A DuckDB file named by `key` in a recorded step, as the full path the layer keeps. A
@@ -8264,9 +8310,13 @@ impl RustGisApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     let running = crate::exportjob::recorded_running_name(self)
                         .or_else(|| crate::readjob::recorded_running_name(self))
-                        .or_else(|| self.recorded_window_read_name());
+                        .or_else(|| self.recorded_window_read_name())
+                        .or_else(|| self.recorded_tool_run_name());
                     #[cfg(target_arch = "wasm32")]
-                    let running = self.recorded_window_read_name().or_else(|| surfaceui::recorded_running_name(self));
+                    let running = self
+                        .recorded_window_read_name()
+                        .or_else(|| surfaceui::recorded_running_name(self))
+                        .or_else(|| self.recorded_tool_run_name());
                     if let Some(tool) = running {
                         return Err(crate::i18n::fmt(
                             "{tool} is still running: wait for it, or cancel it, before stopping recording.",
@@ -8274,6 +8324,12 @@ impl RustGisApp {
                         ));
                     }
                 }
+                // Said once the recording has stopped: a task that can't be made keeps it going.
+                let left_out = self.recorded_web_run_name().map(|tool| {
+                    let text =
+                        crate::i18n::fmt("{tool} is still running, so the recording stopped without its step.", &[("tool", tl_raw!(tool))]);
+                    rustgis_engine::data::loss::Note::loss(rustgis_engine::data::loss::LossCode::DroppedRecordedStep, text)
+                });
                 match self.ws.recording.take() {
                     None => {
                         self.ws.recording = Some(Vec::new());
@@ -8290,6 +8346,9 @@ impl RustGisApp {
                     }
                     Some(steps) if steps.is_empty() => {
                         self.report_skipped_renewals();
+                        if let Some(left_out) = left_out {
+                            self.session.say(left_out);
+                        }
                         self.session.notify(tl!("Nothing was recorded, so no task was made."), false);
                         return Ok(json!({"recording": false, "steps": 0}));
                     }
@@ -8306,6 +8365,9 @@ impl RustGisApp {
                             }
                         };
                         self.report_skipped_renewals();
+                        if let Some(left_out) = left_out {
+                            self.session.say(left_out);
+                        }
                         if let Some(task) = r.get("task").and_then(Value::as_str) {
                             self.ws.task = task.to_string();
                             self.ws.task_step = 0;
