@@ -174,6 +174,8 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         Phase::Read(job) => {
             let Slice { plan, sel, name, crs: typed, owner } = *job;
             let got = std::mem::take(&mut st.got);
+            // A connect refused because of this download can be made now.
+            st.error = None;
             // Another project or map in view: the slice isn't its own (#5698).
             if !owner.in_view(&app.session) {
                 let why = if owner.in_project(&app.session) {
@@ -234,23 +236,32 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     }
 }
 
-/// Connects to the store at the dialog's address, the user's own: its files are fetched wherever
-/// its name points.
-pub(crate) fn connect(app: &mut RustGisApp) {
-    connect_within(app, false);
+/// Connects to the store at `address`, the user's own: its files are fetched wherever its name
+/// points.
+pub(crate) fn connect(app: &mut RustGisApp, address: String) -> Result<(), String> {
+    connect_within(app, address, None, false)
 }
 
-/// [`connect`], to a store a document read from the internet named when `public`: its files are
-/// fetched only from there, however its name resolves.
-pub(crate) fn connect_within(app: &mut RustGisApp, public: bool) {
+/// [`connect`], to a store called `title`, which a document read from the internet named when
+/// `public`: its files are fetched only from there, however its name resolves. Refused, with the
+/// open store and its choices as they were, while a slice of that store is downloading: the slice
+/// is put together from it when it lands.
+pub(crate) fn connect_within(app: &mut RustGisApp, address: String, title: Option<String>, public: bool) -> Result<(), String> {
     let st = &mut app.ui.zarr;
+    if matches!(st.phase, Phase::Read(_)) {
+        return Err(
+            crate::tl!("Not connected: a slice of the open Zarr store is still downloading. Connect again once it is added.").into()
+        );
+    }
+    st.address = address;
+    st.title = title;
     let a = st.address.trim().trim_end_matches('/').to_string();
     st.error = None;
     st.info = None;
     st.store = None;
     if a.is_empty() {
         st.error = Some(crate::tl!("Give a Zarr store's address or folder").to_string());
-        return;
+        return Ok(());
     }
     let lower = a.to_ascii_lowercase();
     st.root = a.clone();
@@ -261,11 +272,11 @@ pub(crate) fn connect_within(app: &mut RustGisApp, public: bool) {
         // it was.
         st.public = public;
         st.fetch(keys, Phase::Meta);
-        return;
+        return Ok(());
     }
     if cfg!(target_arch = "wasm32") {
         st.error = Some(crate::tl!("In the web app, give the store's web address (https://…)").to_string());
-        return;
+        return Ok(());
     }
     match app.run("raster.zarrInfo", json!({"path": a})) {
         Ok(v) => {
@@ -276,6 +287,7 @@ pub(crate) fn connect_within(app: &mut RustGisApp, public: bool) {
         }
         Err(e) => app.ui.zarr.error = Some(e),
     }
+    Ok(())
 }
 
 /// The first variable named for temperature (`temperature_2m`), or the first.
@@ -307,9 +319,9 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                         crate::stale_pick(app, crate::tl!("the Zarr dialog"));
                         return Ok(Value::Null);
                     }
-                    app.ui.zarr.address = d;
-                    app.ui.zarr.title = None;
-                    connect(app);
+                    if let Err(e) = connect(app, d) {
+                        app.ui.zarr.error = Some(e);
+                    }
                 }
                 Ok(Value::Null)
             });
@@ -317,8 +329,10 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         go |= ui.add_enabled(!app.ui.zarr.busy(), egui::Button::new(crate::tl!("Connect"))).clicked();
     });
     if go {
-        app.ui.zarr.title = None;
-        connect(app);
+        let address = app.ui.zarr.address.clone();
+        if let Err(e) = connect(app, address) {
+            app.ui.zarr.error = Some(e);
+        }
     }
     picker(app, ui);
     // The dialog stays open, to add other steps.
@@ -491,7 +505,7 @@ fn add(app: &mut RustGisApp, sel: zarr::Selection, labels: &[String]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rustgis_engine::{Project, Session};
 
@@ -513,8 +527,7 @@ mod tests {
                 done(Ok(cache::Fetched { validators: Default::default(), bytes: b"{}".to_vec(), origin }));
             });
             let mut app = RustGisApp::new(Session::new(Project::default()));
-            app.ui.zarr.address = format!("https://store-{public}.example/data.zarr");
-            connect_within(&mut app, public);
+            connect_within(&mut app, format!("https://store-{public}.example/data.zarr"), None, public).unwrap();
             poll(&mut app, &egui::Context::default());
             let asked = asked.lock().unwrap().clone();
             let want = if public { Reach::Public } else { Reach::Local };
@@ -539,11 +552,9 @@ mod tests {
             done(Ok(cache::Fetched { validators: Default::default(), bytes: b"{}".to_vec(), origin }));
         });
         let mut app = RustGisApp::new(Session::new(Project::default()));
-        app.ui.zarr.address = "https://store-batch.example/data.zarr".into();
-        connect_within(&mut app, true);
+        connect_within(&mut app, "https://store-batch.example/data.zarr".into(), None, true).unwrap();
         // Another connect, with nothing to connect to, before the batch is fetched.
-        app.ui.zarr.address = String::new();
-        connect(&mut app);
+        connect(&mut app, String::new()).unwrap();
         poll(&mut app, &egui::Context::default());
         let asked = asked.lock().unwrap().clone();
         assert!(!asked.is_empty() && asked.iter().all(|c| *c == Reach::Public), "{asked:?}");
@@ -666,11 +677,8 @@ mod tests {
         }
     }
 
-    /// A slice still downloading when another project or map comes into view isn't added to it, and
-    /// says so. One whose map is in view again when it lands, or was renamed, is added, in the
-    /// coordinate system typed when it was asked for (#5698).
-    #[test]
-    fn a_slice_lands_only_on_the_map_it_was_asked_for() {
+    /// Opens a store on the web, and asks for a slice of it, whose files haven't landed.
+    pub(crate) fn ask_for_a_slice(app: &mut RustGisApp) {
         let array = |shape: Value, kind: &str, dims: Value| {
             json!({
                 "zarr_format": 3, "node_type": "array", "shape": shape, "data_type": kind,
@@ -684,7 +692,31 @@ mod tests {
             "lat": array(json!([2]), "float64", json!(["lat"])),
             "lon": array(json!([2]), "float64", json!(["lon"])),
         }}});
+        let st = &mut app.ui.zarr;
+        st.address = "https://example.invalid/dem.zarr".into();
+        st.root = st.address.clone();
+        st.web = true;
+        st.store = Some(zarr::parse_store(&[("zarr.json".into(), root.to_string().into_bytes())]).unwrap());
+        add(app, zarr::Selection { variable: "elev".into(), index: vec![], window: None }, &[]);
+    }
+
+    /// The files of [`ask_for_a_slice`]'s slice, all in: the next [`poll`] adds it.
+    fn land_the_slice(app: &mut RustGisApp) {
         let f64s = |values: [f64; 2]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let st = &mut app.ui.zarr;
+        st.queue.clear();
+        st.got = HashMap::from([
+            ("elev/c/0/0".into(), [1i16, 2, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect()),
+            ("lat/c/0".into(), f64s([43.1, 43.0])),
+            ("lon/c/0".into(), f64s([-79.1, -79.0])),
+        ]);
+    }
+
+    /// A slice still downloading when another project or map comes into view isn't added to it, and
+    /// says so. One whose map is in view again when it lands, or was renamed, is added, in the
+    /// coordinate system typed when it was asked for (#5698).
+    #[test]
+    fn a_slice_lands_only_on_the_map_it_was_asked_for() {
         let new_map = |app: &mut RustGisApp| app.run("map.new", json!({"name": "Second"})).unwrap();
         type Then<'a> = &'a dyn Fn(&mut RustGisApp);
         let cases: [(Then, usize, Option<&str>); 5] = [
@@ -704,21 +736,11 @@ mod tests {
         ];
         for (then, layers, why) in cases {
             let mut app = RustGisApp::new(Session::new(Project::default()));
-            let st = &mut app.ui.zarr;
-            st.root = "https://example.invalid/dem.zarr".into();
-            st.web = true;
-            st.store = Some(zarr::parse_store(&[("zarr.json".into(), root.to_string().into_bytes())]).unwrap());
-            add(&mut app, zarr::Selection { variable: "elev".into(), index: vec![], window: None }, &[]);
+            ask_for_a_slice(&mut app);
             // Its files land after what happens meanwhile.
             then(&mut app);
-            let st = &mut app.ui.zarr;
-            st.crs = "typed for the next slice".into();
-            st.queue.clear();
-            st.got = HashMap::from([
-                ("elev/c/0/0".into(), [1i16, 2, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect()),
-                ("lat/c/0".into(), f64s([43.1, 43.0])),
-                ("lon/c/0".into(), f64s([-79.1, -79.0])),
-            ]);
+            app.ui.zarr.crs = "typed for the next slice".into();
+            land_the_slice(&mut app);
             let mark = app.session.notice_mark();
             poll(&mut app, &egui::Context::default());
             assert_eq!(app.ui.zarr.error, None, "{why:?}");
@@ -728,6 +750,33 @@ mod tests {
             assert_eq!(left.len(), usize::from(why.is_some()), "{left:?}");
             assert!(why.is_none_or(|why| left[0].ends_with(why)), "{left:?}");
             assert!(!app.ui.zarr.busy());
+        }
+    }
+
+    /// Connecting to another store, to a folder or to nothing is refused while a slice downloads,
+    /// and says why: the open store stays, and the slice lands from it (#5772).
+    #[test]
+    fn another_store_is_refused_while_a_slice_downloads() {
+        for other in ["https://example.invalid/other.zarr", "/no/such/folder.zarr", ""] {
+            let mut app = RustGisApp::new(Session::new(Project::default()));
+            ask_for_a_slice(&mut app);
+            let refused = connect(&mut app, other.into()).unwrap_err();
+            assert!(refused.contains("still downloading"), "{refused}");
+            assert_eq!(app.run("ui.addZarr", json!({"address": other})).unwrap_err(), refused);
+            assert_eq!(connect_within(&mut app, other.into(), Some("Forecast".into()), true).unwrap_err(), refused);
+            let st = &mut app.ui.zarr;
+            assert!(matches!(st.phase, Phase::Read(_)) && st.store.is_some(), "{other}");
+            assert_eq!(
+                (st.address.as_str(), &st.root, &st.title, st.public),
+                ("https://example.invalid/dem.zarr", &st.address, &None, false)
+            );
+            // The dialog shows the refusal until the slice lands.
+            st.error = Some(refused);
+            land_the_slice(&mut app);
+            poll(&mut app, &egui::Context::default());
+            assert_eq!((app.ui.zarr.error.clone(), app.session.map().layers.len()), (None, 1), "{other}");
+            connect(&mut app, "https://example.invalid/other.zarr".into()).unwrap();
+            assert_eq!(app.ui.zarr.root, "https://example.invalid/other.zarr");
         }
     }
 }
