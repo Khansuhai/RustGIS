@@ -3346,10 +3346,13 @@ pub(crate) mod tests {
         draw(&mut app);
         assert_eq!(names(&app), [name], "the last search's are replaced");
 
-        app.run("edit.undo", json!({})).unwrap();
-        app.run("edit.undo", json!({})).unwrap();
+        // Undone to the first search's, which are then removed: the next layer gets the second's id.
         let id = drawn(&app);
         app.run("edit.undo", json!({})).unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        let first = drawn(&app);
+        assert_ne!(first, id);
+        app.run("layer.remove", json!({"layer": first})).unwrap();
         assert!(names(&app).is_empty());
         add_mine(&mut app, id);
         draw(&mut app);
