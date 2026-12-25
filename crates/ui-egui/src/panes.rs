@@ -7151,6 +7151,8 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 }
                 _ => ((0..legend.len()).take(MAX_UNIQUE_CLASSES).collect(), legend.len().saturating_sub(MAX_UNIQUE_CLASSES)),
             };
+            // Proportional Symbols' rows compare, as in the Layers pane (#5808).
+            let sizes = legend.iter().any(|e| e.sized).then(|| size_rows_scale(l, &legend));
             let mut seen = std::collections::HashSet::new();
             // The classes ticked to be grouped, by value (not by row, which another can take).
             // By the live layer: layer ids and map names repeat across maps and projects.
@@ -7175,11 +7177,12 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 });
                 let Some((class, class_ref)) = editable else {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-                    patch(
+                    patch_sized(
                         ui.painter(),
                         Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(18.0, 14.0)),
                         &e.symbol,
                         l.geometry_type(),
+                        sizes,
                         Stack::of(l, &e.strokes, &e.fills),
                     );
                     ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
@@ -12835,6 +12838,40 @@ pub(crate) mod tests {
         assert!(drawn[2] <= 14.0, "the largest fits its patch: {drawn:?}");
         for ((_, size), across) in rows.iter().zip(&drawn) {
             assert!((across / drawn[2] - size / rows[2].1).abs() < 1e-3, "{drawn:?} for sizes {rows:?}");
+        }
+    }
+
+    /// The Symbology pane's list draws them at one scale too (#5808).
+    #[test]
+    fn proportional_symbols_rows_compare_in_the_symbology_pane() {
+        let app = RustGisApp::with_sample();
+        let l = app.session.map().layer_by_name("Cities").unwrap().clone();
+        let sizes: Vec<f32> = l.renderer.legend().iter().map(|e| e.symbol.size).collect();
+        assert_eq!(sizes.len(), 3, "the smallest, middle and largest value");
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(300.0, 200.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                legend_list(app, ui, &l, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let circles = h.output().shapes.iter().filter_map(|c| match &c.shape {
+            egui::Shape::Circle(dot) => Some(2.0 * dot.radius),
+            _ => None,
+        });
+        let mut drawn: Vec<f32> = circles.collect();
+        // A row's circle is painted twice: its fill, then its outline.
+        drawn.dedup();
+        assert_eq!(drawn.len(), 3, "a circle a row: {drawn:?}");
+        assert!(drawn[2] <= 14.0, "the largest fits its patch: {drawn:?}");
+        for (size, across) in sizes.iter().zip(&drawn) {
+            assert!((across / drawn[2] - size / sizes[2]).abs() < 1e-3, "{drawn:?} for sizes {sizes:?}");
         }
     }
 

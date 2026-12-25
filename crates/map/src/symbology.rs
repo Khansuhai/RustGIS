@@ -2600,9 +2600,13 @@ impl Renderer {
                     .collect()
             }
             Renderer::Proportional { base, min_size, max_size, min, max, .. } => {
-                [(*min, *min_size), ((min + max) / 2.0, min_size + (max_size - min_size) * 0.707), (*max, *max_size)]
-                    .map(|(v, size)| LegendEntry { sized: true, ..LegendEntry::plain(fmt_num(v), Symbol { size, ..*base }) })
-                    .into()
+                let row = |v: f64, size: f32| LegendEntry { sized: true, ..LegendEntry::plain(fmt_num(v), Symbol { size, ..*base }) };
+                // Without a range every feature is drawn at one size: one row, at that size (#5809).
+                if min == max {
+                    let size = crate::symbol_by::scaled_size(*min, *min, *max, *min_size, *max_size, crate::symbol_by::SizeScaling::Area);
+                    return vec![row(*min, size)];
+                }
+                vec![row(*min, *min_size), row((min + max) / 2.0, min_size + (max_size - min_size) * 0.707), row(*max, *max_size)]
             }
         }
     }
