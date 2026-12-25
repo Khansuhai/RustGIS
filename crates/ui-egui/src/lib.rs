@@ -8967,9 +8967,8 @@ impl RustGisApp {
             "ui.addZarr" => {
                 self.dialogs.open("zarr", &self.session)?;
                 if let Some(a) = p.get("address").and_then(Value::as_str) {
-                    self.ui.zarr.address = a.to_string();
-                    self.ui.zarr.title = None;
-                    zarrui::connect(self);
+                    // The dialog opened above says why too.
+                    zarrui::connect(self, a.to_string()).inspect_err(|e| self.ui.zarr.error = Some(e.clone()))?;
                 }
             }
             // Edit › Dynamic Text: the text tool, the text it places starting with one of the map's
