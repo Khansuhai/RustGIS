@@ -87,6 +87,11 @@ impl State {
     }
 }
 
+/// Says that the slice `name` isn't added, and why.
+fn say_left(session: &mut rustgis_engine::Session, name: &str, why: &str) {
+    session.notify(i18n::fmt("{what} was left: {why}", &[("what", name), ("why", why)]), false);
+}
+
 fn take(slot: &Answer) -> Option<Result<Vec<u8>, String>> {
     slot.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
@@ -181,7 +186,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                 } else {
                     tl_raw!("another project was opened")
                 };
-                app.session.notify(i18n::fmt("{what} was left: {why}", &[("what", &name), ("why", why)]), false);
+                say_left(&mut app.session, &name, why);
                 return;
             }
             let crs = match typed.as_str() {
@@ -245,12 +250,20 @@ pub(crate) fn connect(app: &mut RustGisApp) {
 pub(crate) fn connect_within(app: &mut RustGisApp, public: bool) {
     let st = &mut app.ui.zarr;
     let a = st.address.trim().trim_end_matches('/').to_string();
-    st.error = None;
-    st.info = None;
-    st.store = None;
     if a.is_empty() {
         st.error = Some(crate::tl!("Give a Zarr store's address or folder").to_string());
         return;
+    }
+    st.error = None;
+    st.info = None;
+    st.store = None;
+    // A slice still read from the store before can't be added without it.
+    if matches!(st.phase, Phase::Read(_)) {
+        if let Phase::Read(slice) = std::mem::take(&mut st.phase) {
+            say_left(&mut app.session, &slice.name, tl_raw!("its data source changed"));
+        }
+        st.queue.clear();
+        st.waiting.clear();
     }
     let lower = a.to_ascii_lowercase();
     st.root = a.clone();
@@ -687,7 +700,16 @@ mod tests {
         let f64s = |values: [f64; 2]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         let new_map = |app: &mut RustGisApp| app.run("map.new", json!({"name": "Second"})).unwrap();
         type Then<'a> = &'a dyn Fn(&mut RustGisApp);
-        let cases: [(Then, usize, Option<&str>); 5] = [
+        let connect_to = |app: &mut RustGisApp, address: &str| {
+            app.ui.zarr.address = address.into();
+            connect(app);
+            app.ui.zarr.error = None;
+        };
+        let cases: [(Then, usize, Option<&str>); 8] = [
+            // No other store: the slice is still added.
+            (&|app| connect_to(app, " "), 1, None),
+            (&|app| connect_to(app, "https://example.invalid/other.zarr"), 0, Some("its data source changed")),
+            (&|app| connect_to(app, "no-such-folder.zarr"), 0, Some("its data source changed")),
             (&|_| {}, 1, None),
             (&|app| drop(app.run("map.rename", json!({"name": "Renamed"})).unwrap()), 1, None),
             (&|app| drop(app.run("project.new", json!({})).unwrap()), 0, Some("another project was opened")),
@@ -709,6 +731,7 @@ mod tests {
             st.web = true;
             st.store = Some(zarr::parse_store(&[("zarr.json".into(), root.to_string().into_bytes())]).unwrap());
             add(&mut app, zarr::Selection { variable: "elev".into(), index: vec![], window: None }, &[]);
+            let mark = app.session.notice_mark();
             // Its files land after what happens meanwhile.
             then(&mut app);
             let st = &mut app.ui.zarr;
@@ -719,15 +742,16 @@ mod tests {
                 ("lat/c/0".into(), f64s([43.1, 43.0])),
                 ("lon/c/0".into(), f64s([-79.1, -79.0])),
             ]);
-            let mark = app.session.notice_mark();
-            poll(&mut app, &egui::Context::default());
+            if matches!(app.ui.zarr.phase, Phase::Read(_)) {
+                poll(&mut app, &egui::Context::default());
+            }
             assert_eq!(app.ui.zarr.error, None, "{why:?}");
             assert_eq!(app.session.project.maps.iter().map(|m| m.layers.len()).sum::<usize>(), layers, "{why:?}");
             let left: Vec<String> =
                 app.session.notices_since(mark).iter().filter(|n| n.text.contains("was left")).map(|n| n.text.clone()).collect();
             assert_eq!(left.len(), usize::from(why.is_some()), "{left:?}");
             assert!(why.is_none_or(|why| left[0].ends_with(why)), "{left:?}");
-            assert!(!app.ui.zarr.busy());
+            assert!(!matches!(app.ui.zarr.phase, Phase::Read(_)));
         }
     }
 }
