@@ -36625,6 +36625,74 @@ fn dem_tiles_mosaic_clip_by_polygon_share_a_stretch_and_report_overviews() {
     assert!(e.to_string().contains("overview"), "{e}");
 }
 
+/// A raster clipped to a polygon layer keeps the cells under the features the tools read: the
+/// selection or every one, less those the layer's definition query hides (#5780).
+#[test]
+fn a_raster_is_not_clipped_to_polygons_a_definition_query_hides() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use rustgis_geom::Coord;
+    // A 30 × 10 raster of 1° cells, and squares of 2 × 2 cells, 10° apart.
+    let all = [(0.0, "clay"), (10.0, "sand"), (20.0, "none")];
+    let grid = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let clip = |of: &[(f64, &str)], query: Option<&str>, selection: &[usize], selected_only: Option<bool>| {
+        let mut s = world();
+        let cells = (0..300).map(|i| i as f32).collect();
+        let dem = Raster::new("dem", 30, 10, vec![cells], grid, Crs::LonLat, Some(-1.0), ColorHint::Gray, "Float32").unwrap();
+        let bytes = geotiff::write(&dem, 0).unwrap();
+        crate::cmd::raster::add_raster(&mut s, "dem", rustgis_map::RasterLayer::from_bytes(dem, "dem.tif".to_string(), bytes)).unwrap();
+        let mut ds = Dataset::new("plots", GeometryType::Polygon, vec![Field::new("soil", FieldType::Text)]);
+        for &(x, soil) in of {
+            let ring = [(x, 0.0), (x + 2.0, 0.0), (x + 2.0, 2.0), (x, 2.0), (x, 0.0)].map(|(x, y)| Coord::new(x, y));
+            ds.push(Some(Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![V::Text(soil.into())]);
+        }
+        crate::cmd::layer::add_dataset(&mut s, ds);
+        let id = s.map().layer_by_name("plots").unwrap().id;
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.definition_query = query.map(Into::into);
+        l.selection = selection.to_vec();
+        let mark = s.notice_mark();
+        let v =
+            s.run("raster.process", &json!({"layer": "dem", "operation": "clip", "polygon": "plots", "selectedOnly": selected_only}))?;
+        let r = out_raster(&s, &v);
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss(), n.translated(|key, _| key.into()))).collect();
+        Ok::<_, String>((v, (r.width, r.height, r.transform, r.bands[0].data.clone()), said))
+    };
+    let of = |of: &[(f64, &str)]| clip(of, None, &[], None).unwrap().1;
+
+    // The hidden square is neither kept nor in the window, as if it weren't there.
+    for selected_only in [None, Some(false)] {
+        let (v, raster, said) = clip(&all, Some("soil <> 'none'"), &[], selected_only).unwrap();
+        assert_eq!((raster.0, raster.1), (12, 2), "{selected_only:?}");
+        assert_eq!(raster, of(&all[..2]), "{selected_only:?}");
+        assert!(said.is_empty() && v.get("messages").is_none(), "a query's own doing is no loss: {said:?} {v}");
+    }
+    // A selection is cut to what the query shows, and `selectedOnly: false` still sets it aside.
+    for (selected_only, kept) in [(None, &all[..1]), (Some(true), &all[..1]), (Some(false), &all[..2])] {
+        assert_eq!(clip(&all, Some("soil <> 'none'"), &[0, 2], selected_only).unwrap().1, of(kept), "{selected_only:?}");
+    }
+    // With nothing left to clip to, the run is refused, in the tools' words.
+    for (query, selection) in [("soil = 'silt'", &[][..]), ("soil <> 'none'", &[2])] {
+        let e = clip(&all, Some(query), selection, None).unwrap_err();
+        assert!(e.contains("plots: its definition query hides every feature the tool would read"), "{query}: {e}");
+    }
+    // A query that can't be read isn't applied, as on the map, and that is said with its code, in
+    // the words other commands use, which are translated. A script reads it in the answer.
+    let (v, raster, said) = clip(&all, Some("no_such_field = 1"), &[], None).unwrap();
+    assert_eq!(raster, of(&all));
+    assert!(
+        matches!(&said[..], [(text, Some(LossCode::AssumedNoQuery), Some(key))]
+            if text.starts_with("1 layer with an unreadable definition query; reading without that query: plots: ")
+                && key == "{count} layer with an unreadable definition query; reading without that query: {layers}"
+                && v["messages"] == json!([text])),
+        "{said:?} {v}"
+    );
+    // A run that then fails says it with its error.
+    let e = clip(&[(100.0, "clay")], Some("no_such_field = 1"), &[], None).unwrap_err();
+    assert!(e.contains("no cell of dem") && e.contains("reading without that query: plots: "), "{e}");
+}
+
 /// Model Designer graphs: validated, run in flow order, intermediate results dropped, outputs named.
 fn model_graphs(s: &mut Session) {
     let graph = json!({
@@ -44637,74 +44705,6 @@ fn polygons_burned_onto_a_chosen_grid() {
     assert_eq!((s.map().layers.len(), s.project.tables.len()), (layers, tables), "nothing added by a refused run");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the staged file is removed");
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-/// A raster clipped to a polygon layer keeps the cells under the features the tools read: the
-/// selection or every one, less those the layer's definition query hides (#5780).
-#[test]
-fn a_raster_is_not_clipped_to_polygons_a_definition_query_hides() {
-    use rustgis_data::loss::LossCode;
-    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
-    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
-    use rustgis_geom::Coord;
-    // A 30 × 10 raster of 1° cells, and squares of 2 × 2 cells, 10° apart.
-    let all = [(0.0, "clay"), (10.0, "sand"), (20.0, "none")];
-    let grid = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
-    let clip = |of: &[(f64, &str)], query: Option<&str>, selection: &[usize], selected_only: Option<bool>| {
-        let mut s = world();
-        let cells = (0..300).map(|i| i as f32).collect();
-        let dem = Raster::new("dem", 30, 10, vec![cells], grid, Crs::LonLat, Some(-1.0), ColorHint::Gray, "Float32").unwrap();
-        let bytes = geotiff::write(&dem, 0).unwrap();
-        crate::cmd::raster::add_raster(&mut s, "dem", rustgis_map::RasterLayer::from_bytes(dem, "dem.tif".to_string(), bytes)).unwrap();
-        let mut ds = Dataset::new("plots", GeometryType::Polygon, vec![Field::new("soil", FieldType::Text)]);
-        for &(x, soil) in of {
-            let ring = [(x, 0.0), (x + 2.0, 0.0), (x + 2.0, 2.0), (x, 2.0), (x, 0.0)].map(|(x, y)| Coord::new(x, y));
-            ds.push(Some(Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![V::Text(soil.into())]);
-        }
-        crate::cmd::layer::add_dataset(&mut s, ds);
-        let id = s.map().layer_by_name("plots").unwrap().id;
-        let l = s.map_mut().layer_mut(id).unwrap();
-        l.definition_query = query.map(Into::into);
-        l.selection = selection.to_vec();
-        let mark = s.notice_mark();
-        let v =
-            s.run("raster.process", &json!({"layer": "dem", "operation": "clip", "polygon": "plots", "selectedOnly": selected_only}))?;
-        let r = out_raster(&s, &v);
-        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss(), n.translated(|key, _| key.into()))).collect();
-        Ok::<_, String>((v, (r.width, r.height, r.transform, r.bands[0].data.clone()), said))
-    };
-    let of = |of: &[(f64, &str)]| clip(of, None, &[], None).unwrap().1;
-
-    // The hidden square is neither kept nor in the window, as if it weren't there.
-    for selected_only in [None, Some(false)] {
-        let (v, raster, said) = clip(&all, Some("soil <> 'none'"), &[], selected_only).unwrap();
-        assert_eq!((raster.0, raster.1), (12, 2), "{selected_only:?}");
-        assert_eq!(raster, of(&all[..2]), "{selected_only:?}");
-        assert!(said.is_empty() && v.get("messages").is_none(), "a query's own doing is no loss: {said:?} {v}");
-    }
-    // A selection is cut to what the query shows, and `selectedOnly: false` still sets it aside.
-    for (selected_only, kept) in [(None, &all[..1]), (Some(true), &all[..1]), (Some(false), &all[..2])] {
-        assert_eq!(clip(&all, Some("soil <> 'none'"), &[0, 2], selected_only).unwrap().1, of(kept), "{selected_only:?}");
-    }
-    // With nothing left to clip to, the run is refused, in the tools' words.
-    for (query, selection) in [("soil = 'silt'", &[][..]), ("soil <> 'none'", &[2])] {
-        let e = clip(&all, Some(query), selection, None).unwrap_err();
-        assert!(e.contains("plots: its definition query hides every feature the tool would read"), "{query}: {e}");
-    }
-    // A query that can't be read isn't applied, as on the map, and that is said with its code, in
-    // the words other commands use, which are translated. A script reads it in the answer.
-    let (v, raster, said) = clip(&all, Some("no_such_field = 1"), &[], None).unwrap();
-    assert_eq!(raster, of(&all));
-    assert!(
-        matches!(&said[..], [(text, Some(LossCode::AssumedNoQuery), Some(key))]
-            if text.starts_with("1 layer with an unreadable definition query; reading without that query: plots: ")
-                && key == "{count} layer with an unreadable definition query; reading without that query: {layers}"
-                && v["messages"] == json!([text])),
-        "{said:?} {v}"
-    );
-    // A run that then fails says it with its error.
-    let e = clip(&[(100.0, "clay")], Some("no_such_field = 1"), &[], None).unwrap_err();
-    assert!(e.contains("no cell of dem") && e.contains("reading without that query: plots: "), "{e}");
 }
 
 /// Georeferencing, projecting and rasterizing need a plugin's `files` only when given a `path`: a
