@@ -7,6 +7,7 @@
 //! can't be read are skipped and counted; unreadable polygon holes are omitted and counted.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use roxmltree::{Node, NodeId, ParsingOptions};
@@ -313,6 +314,30 @@ fn has_unread_address(n: &Node, read: &str) -> bool {
     found.iter().any(|a| *a != read && !words.contains(a))
 }
 
+/// Whether an iTunes category, or one inside it, is named (its `text`) by something that is not
+/// among the item's categories.
+fn has_unread_category(c: &Node, categories: &HashSet<&str>) -> bool {
+    walk(*c, 0, &mut |d| {
+        d.is_element()
+            && local(&d) == "category"
+            && d.attribute("text").map(str::trim).is_some_and(|t| !t.is_empty() && !categories.contains(t))
+    })
+}
+
+/// Where an element that gives a place says it is (its text, when that isn't coordinates) and what
+/// it is in GML, to tell whether two say the same place.
+fn place_said<'a>(n: &Node<'a, '_>) -> (std::result::Result<Vec<Coord>, String>, Option<&'a str>) {
+    let mut gml = None;
+    walk(*n, 0, &mut |d| {
+        if d.is_element() && matches!(local(&d), "Point" | "LineString" | "Polygon" | "Envelope") {
+            gml = Some(local(&d));
+        }
+        gml.is_some()
+    });
+    let text = bounded_text(n);
+    (lat_lons(&text).ok_or(text), gml)
+}
+
 /// What is lost of an element of a field's kind, as the notice names it. One that was picked
 /// loses text beside a category's `term` or the addresses inside it, such as the links of an
 /// XHTML `summary`. Another loses what it holds, unless it is empty or says what was read for its
@@ -333,6 +358,9 @@ fn field_loss<'a>(
         _ => &picked.id,
     };
     let inside = || Cow::Owned(format!("addresses inside {name}"));
+    if name == "category" && !nil(c) && has_unread_category(c, categories) {
+        return Some(Cow::Borrowed(name));
+    }
     if let Some(&read) = used.get(&c.id()) {
         let text = bounded_text(c);
         if name == "category" && !text.is_empty() && !categories.contains(text.as_str()) {
@@ -365,11 +393,13 @@ fn field_loss<'a>(
 
 /// Counts, by name, what an item holds that isn't read, and so is left out: the child elements
 /// that aren't read and hold something (`elev`, `author`, `enclosure` and the like), another
-/// value of a field (see [`field_loss`]), a category's `label` of its own, and a second place of
-/// another kind, such as a `polygon` beside the `point` that is read. A W3C point beside a
-/// `point` is the same place given twice, which feeds do, and not a second one; neither is a
-/// second element of the name that is read. An Atom entry is an item here too, as in the notices
-/// beside this one.
+/// value of a field (see [`field_loss`]), a category's `label` of its own and the `scheme` or
+/// `domain` it is from, a link's `title`, and a second place: of another kind, such as a `polygon`
+/// beside the `point` that is read, or of the same kind somewhere else. A W3C point beside a
+/// `point` is the same place given twice, which feeds do, and not a second one. Attributes that say
+/// how a value is written (`type`, `hreflang`, `length`, `isPermaLink`) are on most ordinary feeds
+/// and tell nothing of the item, so they aren't counted. An Atom entry is an item here too, as in
+/// the notices beside this one.
 fn count_left_out<'a>(item: &Node<'a, '_>, picked: &Picked<'a, '_>, left_out: &mut LeftOut) {
     // The place `place` reads, found once for the item: the first it has of `FIRST_PLACES`.
     let placed = FIRST_PLACES.into_iter().find(|n| item.children().any(|e| e.is_element() && local(&e) == *n));
@@ -393,8 +423,12 @@ fn count_left_out<'a>(item: &Node<'a, '_>, picked: &Picked<'a, '_>, left_out: &m
             seen.insert(name);
         }
     };
+    // The first element of each place's name, the one `place` reads, and what it says once a second
+    // is met.
+    let mut first_places: HashMap<&str, (Node, Option<_>)> = HashMap::new();
     for c in item.children().filter(Node::is_element) {
         let name = local(&c);
+        let own = |a: &str| c.attribute(a).map(str::trim).filter(|v| !v.is_empty());
         // An item inside this one is read as a feature of its own.
         if matches!(name, "item" | "entry") {
             continue;
@@ -404,13 +438,41 @@ fn count_left_out<'a>(item: &Node<'a, '_>, picked: &Picked<'a, '_>, left_out: &m
             if second && holds_something(&c) {
                 record(Cow::Borrowed(name));
             }
+            if placed.map_or(GEO_ELEMENTS.contains(&name), |p| p == name) {
+                match first_places.entry(name) {
+                    Entry::Vacant(first) => {
+                        first.insert((c, None));
+                    }
+                    Entry::Occupied(mut first) if holds_something(&c) => {
+                        let (first, said) = first.get_mut();
+                        if *said.get_or_insert_with(|| place_said(first)) != place_said(&c) {
+                            record(Cow::Owned(format!("second {name}")));
+                        }
+                    }
+                    Entry::Occupied(_) => {}
+                }
+            }
         } else if name == "category" || name == "link" || [TITLE, DESCRIPTION, DATE, ID].iter().any(|f| f.contains(&name)) {
-            if let Some(loss) = field_loss(&c, picked, &used, &categories) {
+            let loss = field_loss(&c, picked, &used, &categories);
+            let link_lost = loss.as_deref() == Some("link");
+            if let Some(loss) = loss {
                 record(loss);
             }
-            let label = c.attribute("label").map(str::trim).filter(|l| !l.is_empty());
-            if name == "category" && !nil(&c) && label.is_some_and(|l| !categories.contains(l)) {
-                record(Cow::Borrowed("category label"));
+            if name == "category" && !nil(&c) {
+                if own("label").is_some_and(|l| !categories.contains(l)) {
+                    record(Cow::Borrowed("category label"));
+                }
+                // Atom's and RSS's names for the vocabulary the category is from.
+                for (attribute, said) in [("scheme", "category scheme"), ("domain", "category domain")] {
+                    if own(attribute).is_some() {
+                        record(Cow::Borrowed(said));
+                    }
+                }
+            }
+            // A link left out is said whole, and its title with it.
+            let read = |t: &str| [&picked.title, &picked.link].into_iter().flatten().any(|(_, v)| v == t);
+            if name == "link" && !link_lost && !nil(&c) && own("title").is_some_and(|t| !read(t)) {
+                record(Cow::Borrowed("link title"));
             }
         } else if holds_something(&c) {
             record(Cow::Borrowed(name));
@@ -820,6 +882,79 @@ mod tests {
                 (r#"<category term="eq">eq</category>"#, "eq", ""),
             ],
         );
+    }
+
+    #[test]
+    fn a_categorys_vocabulary_is_said() {
+        check(
+            5,
+            &[
+                (r#"<category term="eq" scheme="https://x.org/kinds"/>"#, "eq", "category scheme on 1 item"),
+                (r#"<category domain="https://x.org/kinds">eq</category>"#, "eq", "category domain on 1 item"),
+                (r#"<category term="eq" scheme=" "/>"#, "eq", ""),
+                (r#"<category xsi:nil="true" scheme="https://x.org/kinds"/>"#, "", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn an_itunes_category_is_said() {
+        let podcast = |body: &str| format!(r#"<x:category xmlns:x="http://www.itunes.com/dtds/podcast-1.0.dtd" {body}"#);
+        check(
+            5,
+            &[
+                (&podcast(r#"text="Science"/>"#), "", "category on 1 item"),
+                (
+                    &podcast(r#"text="Science"><x:category text="Earth"/></x:category><category>Science</category>"#),
+                    "Science",
+                    "category on 1 item",
+                ),
+                (&podcast(r#"text="Science"/><category>Science</category>"#), "Science", ""),
+                (&podcast(r#"text=" "/>"#), "", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_links_title_is_said_and_hints_are_not() {
+        check(
+            1,
+            &[
+                (r#"<link href="https://x.org/a" title="Report"/>"#, "https://x.org/a", "link title on 1 item"),
+                (r#"<title>Report</title><link href="https://x.org/a" title="Report"/>"#, "https://x.org/a", ""),
+                (r#"<link href="https://x.org/a"/><link href="https://x.org/b" title="Data"/>"#, "https://x.org/a", "link on 1 item"),
+                (r#"<link href="https://x.org/a" type="text/html" hreflang="en" length="10"/>"#, "https://x.org/a", ""),
+                (r#"<link>https://x.org/a</link><guid isPermaLink="false">1</guid>"#, "https://x.org/a", ""),
+            ],
+        );
+    }
+
+    /// `one` puts a point after the body, so a point in the body is the one read.
+    #[test]
+    fn a_second_place_of_the_same_kind_is_said() {
+        let said = |body: &str| one(body).1;
+        assert_eq!(said("<georss:point>46 -111</georss:point>"), "second point on 1 item");
+        for same in ["45 -110", " 45.0,-110 ", "45 -110</georss:point><georss:point>"] {
+            assert_eq!(said(&format!("<georss:point>{same}</georss:point>")), "", "{same}");
+        }
+        let w3c = |body: &str| {
+            let xml = format!(r#"<rss xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#"><channel><item>{body}</item></channel></rss>"#);
+            read("w.rss", xml.as_bytes()).unwrap()[0].1.messages.texts().map(str::to_string).collect::<Vec<_>>()
+        };
+        let at = |lat: f64| format!("<geo:Point><geo:lat>{lat}</geo:lat> <geo:long>-110</geo:long></geo:Point>");
+        assert_eq!(w3c(&(at(45.0) + &at(46.0))), ["w: GeoRSS details this reader doesn't keep were left out: second Point on 1 item"]);
+        assert!(w3c(&(at(45.0) + &at(45.0))).is_empty());
+        let gml = |kind: &str, at: &str| {
+            format!("<georss:where><g:{kind} xmlns:g='http://www.opengis.net/gml'><g:pos>{at}</g:pos></g:{kind}></georss:where>")
+        };
+        let wheres = |second: String| {
+            let xml = format!(
+                r#"<rss xmlns:georss="http://www.georss.org/georss"><channel><item>{}{second}</item></channel></rss>"#,
+                gml("Point", "45 -110")
+            );
+            read("g.rss", xml.as_bytes()).unwrap()[0].1.messages.len()
+        };
+        assert_eq!([wheres(gml("Point", "45 -110")), wheres(gml("Point", "46 -110")), wheres(gml("LineString", "45 -110"))], [0, 1, 1]);
     }
 
     #[test]
