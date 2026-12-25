@@ -251,8 +251,6 @@ struct Reader {
     string_keys: [HashSet<String>; 3],
     /// Names of `Data` without a `value`, which declare a column, each once.
     declared: Vec<String>,
-    /// Extended data entries past the column cap.
-    dropped_keys: usize,
     /// What was lost, by the layers ([`BITS`]) it was lost to.
     lost: LossesByLayer<KmlLosses>,
     /// Links to other KML files, which aren't opened.
@@ -521,6 +519,8 @@ struct KmlLosses {
     skipped: usize,
     duplicate_entries: usize,
     duplicate_placemarks: usize,
+    /// Extended data entries past the column cap.
+    dropped_keys: usize,
     geometry: GeometryLosses,
     /// Details of the placemarks kept that aren't read.
     left_out: LeftOut,
@@ -531,6 +531,7 @@ impl Losses for KmlLosses {
         self.skipped += other.skipped;
         self.duplicate_entries += other.duplicate_entries;
         self.duplicate_placemarks += other.duplicate_placemarks;
+        self.dropped_keys += other.dropped_keys;
         self.geometry.add(&other.geometry);
         self.left_out.merge(&other.left_out);
     }
@@ -676,7 +677,6 @@ impl Reader {
             styles: HashMap::new(),
             maps: HashMap::new(),
             inline: HashMap::new(),
-            dropped_keys: 0,
             rows: Vec::new(),
             keys: Vec::new(),
             declared: Vec::new(),
@@ -752,7 +752,8 @@ impl Reader {
     fn declare(&mut self, name: &str) {
         if !self.keys.iter().any(|k| k == name) {
             if self.keys.len() >= MAX_KEYS {
-                self.dropped_keys += 1;
+                // A declared name no placemark holds is no layer's.
+                self.lost.of(0).dropped_keys += 1;
             } else {
                 self.held = self.held.saturating_add(kept_bytes(name).saturating_mul(4));
                 self.keys.push(name.to_string());
@@ -835,7 +836,7 @@ impl Reader {
         let mut data = Vec::new();
         let mut string_indices = Vec::new();
         let mut seen = HashSet::new();
-        let mut duplicates = 0usize;
+        let (mut duplicates, mut dropped_keys) = (0usize, 0usize);
         if let Some(ext) = child(pm, "ExtendedData") {
             for d in ext.descendants().filter(|d| d.is_element()) {
                 if local(&d) == "Data" && child(&d, "value").is_none() {
@@ -878,7 +879,7 @@ impl Reader {
                     if !self.keys.contains(&k) {
                         // At most MAX_KEYS columns of extended data; the rest are dropped.
                         if self.keys.len() >= MAX_KEYS {
-                            self.dropped_keys += 1;
+                            dropped_keys += 1;
                             continue;
                         }
                         self.held = self.held.saturating_add(kept_bytes(&k).saturating_mul(4));
@@ -932,7 +933,9 @@ impl Reader {
             push(Geometry::Polygon(parts.polygons), BITS[2], &parts.zm[2], &mut self.rows, &mut self.string_keys[2]);
         }
         if kept == 0 {
-            self.lost.of(parts.meant).skipped += 1;
+            let lost = self.lost.of(parts.meant);
+            lost.skipped += 1;
+            lost.dropped_keys += dropped_keys;
             return;
         }
         for (kind, lost) in BITS.into_iter().zip(&losses) {
@@ -942,6 +945,7 @@ impl Reader {
         self.lost.of(BITS[1]).left_out.merge(&parts.left_out);
         let lost = self.lost.of(kept);
         count_elements(pm, "placemark", |c| PLACEMARK_DETAILS.contains(&local(c)) && holds_something(c), &mut lost.left_out);
+        lost.dropped_keys += dropped_keys;
         if duplicates > 0 {
             lost.duplicate_entries += duplicates;
             lost.duplicate_placemarks += 1;
@@ -1040,7 +1044,7 @@ impl Reader {
                 ),
             ));
         }
-        if self.dropped_keys > 0 {
+        if lost.dropped_keys > 0 {
             report.messages.push(crate::loss::Note::loss(
                 crate::loss::LossCode::DroppedOverLimit,
                 format!("{name}: extended data past {MAX_KEYS} distinct names was left out"),
@@ -1409,6 +1413,29 @@ mod tests {
             assert_eq!(ds.value(0, ds.field_index("kind").unwrap()), &Value::Text("first".into()));
         }
         assert_eq!(layers[0].dataset.value(1, layers[0].dataset.field_index("n").unwrap()), &Value::Int(7));
+    }
+
+    /// Extended data past the column cap is said by the layers whose placemarks held it, and a
+    /// declared name no placemark holds by every layer.
+    #[test]
+    fn each_layer_alone_says_its_own_names_past_the_column_cap() {
+        let data = (0..MAX_KEYS).map(|i| format!("<Data name=\"k{i}\"><value>1</value></Data>")).collect::<String>();
+        let schema = (0..=MAX_KEYS).map(|i| format!("<SimpleField name=\"k{i}\" type=\"string\"/>")).collect::<String>();
+        for (schema, extra, said) in [
+            (String::new(), "", [false, false]),
+            (String::new(), "<Data name=\"extra\"><value>1</value></Data>", [false, true]),
+            (format!("<Schema name=\"s\" id=\"s\">{schema}</Schema>"), "", [true, true]),
+        ] {
+            let xml = format!(
+                "<kml><Document>{schema}<Placemark><ExtendedData>{data}</ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark>\
+                 <Placemark><ExtendedData>{extra}</ExtendedData><LineString><coordinates>0,0 1,1</coordinates></LineString></Placemark></Document></kml>"
+            );
+            let layers = read("cap.kml", xml.as_bytes()).unwrap();
+            let says = |r: &ReadReport| r.messages.iter().any(|m| m.contains("distinct names"));
+            let alone: Vec<_> = layers.iter().map(|l| says(l.report.alone.as_ref().unwrap())).collect();
+            assert_eq!(alone, said);
+            assert_eq!(says(&layers[0].report), said.contains(&true));
+        }
     }
 
     #[test]

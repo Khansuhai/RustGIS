@@ -223,6 +223,11 @@ fn field_read(c: &Node) -> bool {
     taken || !address()
 }
 
+/// The element of an item that [`place`] reads its place from: the first it has of [`FIRST_PLACES`].
+fn place_element<'a, 'input>(item: &Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+    FIRST_PLACES.into_iter().find_map(|n| child(item, n))
+}
+
 /// Counts, by name, the child elements of an item that aren't read and hold something, and so
 /// are left out of what is read: `elev`, `author`, `enclosure` and the like, and a second place
 /// of another kind, such as a `polygon` beside the `point` that is read. A W3C point beside a
@@ -230,8 +235,8 @@ fn field_read(c: &Node) -> bool {
 /// second element of the name that is read. An Atom entry is an item here too, as in the notices
 /// beside this one.
 fn count_left_out(item: &Node, left_out: &mut LeftOut) {
-    // The place `place` reads, found once for the item: the first it has of `FIRST_PLACES`.
-    let placed = FIRST_PLACES.into_iter().find(|n| item.children().any(|e| e.is_element() && local(&e) == *n));
+    let place = place_element(item);
+    let placed = place.as_ref().map(local);
     count_elements(
         item,
         "item",
@@ -256,8 +261,7 @@ const POLYGONS: u8 = 4;
 /// The layer an item whose place can't be read would have been in, by the element [`place`] takes,
 /// or none when that doesn't say.
 fn layer_meant(item: &Node) -> u8 {
-    let place = FIRST_PLACES.into_iter().find_map(|n| item.children().find(|e| e.is_element() && local(e) == n));
-    let Some(place) = place else { return POINTS };
+    let Some(place) = place_element(item) else { return POINTS };
     match local(&place) {
         "point" => POINTS,
         "line" => LINES,
