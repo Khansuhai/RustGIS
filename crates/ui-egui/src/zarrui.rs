@@ -794,9 +794,10 @@ pub(crate) mod tests {
             st.error = Some(refused.clone());
             app.ui.opendata.error = Some(refused);
             land_the_slice(&mut app);
+            let previous = crate::i18n::current();
             crate::i18n::set_current(crate::i18n::lang_from_tag("zh").unwrap());
             poll(&mut app, &egui::Context::default());
-            crate::i18n::set_current(crate::i18n::Lang::EN);
+            crate::i18n::set_current(previous);
             assert_eq!((&app.ui.zarr.error, &app.ui.opendata.error, app.session.map().layers.len()), (&None, &None, 1), "{other}");
             connect(&mut app, "https://example.invalid/other.zarr".into()).unwrap();
             assert_eq!(app.ui.zarr.root, "https://example.invalid/other.zarr");
