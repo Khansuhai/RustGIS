@@ -587,6 +587,20 @@ mod tests {
         }
     }
 
+    /// A feed with nothing left out says nothing, on any of its layers.
+    #[test]
+    fn a_clean_feed_of_several_layers_says_nothing() {
+        let xml = br#"<rss xmlns:georss="http://www.georss.org/georss"><channel>
+<item><georss:point>1 2</georss:point></item><item><georss:line>1 2 3 4</georss:line></item></channel></rss>"#;
+        let layers = read("a.rss", xml).unwrap();
+        assert_eq!(layers.len(), 2);
+        for (ds, report) in &layers {
+            let alone = report.alone.as_ref().unwrap();
+            assert!(report.messages.is_empty() && alone.messages.is_empty(), "{}: {report:?}", ds.name);
+            assert_eq!((report.skipped, alone.skipped), (0, 0), "{}", ds.name);
+        }
+    }
+
     #[test]
     fn xml_loss_excess_point_pairs_are_counted() {
         for place in [

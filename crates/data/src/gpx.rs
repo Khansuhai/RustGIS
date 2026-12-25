@@ -324,6 +324,19 @@ mod tests {
         assert_eq!(skipped, [("a waypoints", 1, 0), ("a tracks", 0, 1), ("a track points", 0, 1)]);
     }
 
+    /// A file with nothing left out says nothing, on any of its layers.
+    #[test]
+    fn a_clean_file_of_several_layers_says_nothing() {
+        let xml = br#"<gpx><wpt lat="1" lon="2"/><trk><trkseg><trkpt lat="1" lon="2"/><trkpt lat="3" lon="4"/></trkseg></trk></gpx>"#;
+        let layers = read("a.gpx", xml).unwrap();
+        assert_eq!(layers.iter().map(|(ds, _)| ds.name.as_str()).collect::<Vec<_>>(), ["a waypoints", "a tracks", "a track points"]);
+        for (ds, report) in &layers {
+            let alone = report.alone.as_ref().unwrap();
+            assert!(report.messages.is_empty() && alone.messages.is_empty(), "{}: {report:?}", ds.name);
+            assert_eq!((report.skipped, alone.skipped), (0, 0), "{}", ds.name);
+        }
+    }
+
     #[test]
     fn xml_loss_short_segments_are_counted_but_their_points_remain() {
         let xml = br#"<gpx><trk><name>kept</name><trkseg><trkpt lat="1" lon="2"/><trkpt lat="3" lon="4"/></trkseg><trkseg><trkpt lat="5" lon="6"/></trkseg><trkseg/></trk></gpx>"#;
