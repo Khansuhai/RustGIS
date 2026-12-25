@@ -8312,7 +8312,10 @@ impl RustGisApp {
                         .or_else(|| self.recorded_window_read_name())
                         .or_else(|| self.recorded_tool_run_name());
                     #[cfg(target_arch = "wasm32")]
-                    let running = self.recorded_window_read_name().or_else(|| self.recorded_tool_run_name());
+                    let running = self
+                        .recorded_window_read_name()
+                        .or_else(|| surfaceui::recorded_running_name(self))
+                        .or_else(|| self.recorded_tool_run_name());
                     if let Some(tool) = running {
                         return Err(crate::i18n::fmt(
                             "{tool} is still running: wait for it, or cancel it, before stopping recording.",
@@ -9174,6 +9177,7 @@ impl RustGisApp {
                 self.dialogs.open(which, &self.session)?;
                 // Rename Map / Rename Layout remember which one (`target`, by name; default the
                 // one in view), so renaming another from the Browser leaves the view alone.
+                // Rename finds it again by its live instance: names repeat from project to project.
                 if matches!(which, "renameMap" | "renameLayout") {
                     let target = p.get("target").and_then(Value::as_str);
                     let pr = &self.session.project;
@@ -9182,15 +9186,15 @@ impl RustGisApp {
                             Some(n) => pr.maps.iter().find(|m| m.name.eq_ignore_ascii_case(n)),
                             None => pr.maps.get(pr.active_map),
                         }
-                        .map(|m| m.name.clone())
+                        .map(|m| (m.name.clone(), m.instance_id()))
                     } else {
                         match target {
                             Some(n) => pr.layouts.iter().find(|l| l.name.eq_ignore_ascii_case(n)),
                             None => self.session.active_layout.and_then(|i| pr.layouts.get(i)),
                         }
-                        .map(|l| l.name.clone())
+                        .map(|l| (l.name.clone(), l.instance_id()))
                     };
-                    let Some(name) = found else {
+                    let Some((name, instance)) = found else {
                         self.dialogs.open = None;
                         // With no target, only Rename Layout can miss: no layout is open.
                         return Err(match target {
@@ -9198,6 +9202,7 @@ impl RustGisApp {
                             None => tl!("open a layout first").to_string(),
                         });
                     };
+                    self.dialogs.renamed_instance = Some(instance);
                     self.dialogs.a = name.clone();
                     self.dialogs.text = name;
                 }
