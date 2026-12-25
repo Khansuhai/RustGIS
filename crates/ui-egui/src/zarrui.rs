@@ -69,6 +69,9 @@ pub struct State {
     /// without metadata.
     forbidden: usize,
     pub error: Option<String>,
+    /// What connects refused during this download were told, as shown: more than one only when
+    /// the language changed meanwhile.
+    refused: Vec<String>,
     /// Add the variable as a layer that follows the time slider (opengeos/RustGIS#554).
     pub follow: bool,
 }
@@ -91,11 +94,6 @@ fn take(slot: &Answer) -> Option<Result<Vec<u8>, String>> {
     slot.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// Why another store can't be connected to while a slice is downloading.
-fn refusal() -> &'static str {
-    crate::tl!("Not connected: a slice of the open Zarr store is still downloading. Connect again once it is added.")
-}
-
 /// Moves fetches along, and acts when a batch is in.
 pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     let reading = matches!(app.ui.zarr.phase, Phase::Read(_));
@@ -103,8 +101,9 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     // The download is over: a connect refused because of it, here or in the Web Data pane, can be
     // made now.
     if reading && !app.ui.zarr.busy() {
+        let refused = std::mem::take(&mut app.ui.zarr.refused);
         for error in [&mut app.ui.zarr.error, &mut app.ui.opendata.error] {
-            if error.as_deref() == Some(refusal()) {
+            if error.as_ref().is_some_and(|error| refused.contains(error)) {
                 *error = None;
             }
         }
@@ -266,7 +265,12 @@ pub(crate) fn connect(app: &mut RustGisApp, address: String) -> Result<(), Strin
 pub(crate) fn connect_within(app: &mut RustGisApp, address: String, title: Option<String>, public: bool) -> Result<(), String> {
     let st = &mut app.ui.zarr;
     if matches!(st.phase, Phase::Read(_)) {
-        return Err(refusal().into());
+        let why =
+            crate::tl!("Not connected: a slice of the open Zarr store is still downloading. Connect again once it is added.").to_string();
+        if !st.refused.contains(&why) {
+            st.refused.push(why.clone());
+        }
+        return Err(why);
     }
     st.address = address;
     st.title = title;
@@ -782,14 +786,17 @@ pub(crate) mod tests {
             let st = &mut app.ui.zarr;
             assert!(matches!(st.phase, Phase::Read(_)) && st.store.is_some(), "{other}");
             assert_eq!(
-                (st.address.as_str(), &st.root, &st.title, st.public),
-                ("https://example.invalid/dem.zarr", &st.address, &None, false)
+                (st.address.as_str(), st.root.as_str(), &st.title, st.public),
+                ("https://example.invalid/dem.zarr", "https://example.invalid/dem.zarr", &None, false)
             );
-            // The dialog and the Web Data pane show the refusal until the slice lands.
+            // The dialog and the Web Data pane show the refusal until the slice lands, also when the
+            // language changed meanwhile.
             st.error = Some(refused.clone());
             app.ui.opendata.error = Some(refused);
             land_the_slice(&mut app);
+            crate::i18n::set_current(crate::i18n::lang_from_tag("zh").unwrap());
             poll(&mut app, &egui::Context::default());
+            crate::i18n::set_current(crate::i18n::Lang::EN);
             assert_eq!((&app.ui.zarr.error, &app.ui.opendata.error, app.session.map().layers.len()), (&None, &None, 1), "{other}");
             connect(&mut app, "https://example.invalid/other.zarr".into()).unwrap();
             assert_eq!(app.ui.zarr.root, "https://example.invalid/other.zarr");
