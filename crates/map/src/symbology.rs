@@ -2605,8 +2605,12 @@ impl Renderer {
                     let size = crate::symbol_by::scaled_size(v, *min, *max, *min_size, *max_size, crate::symbol_by::SizeScaling::Area);
                     LegendEntry { sized: true, ..LegendEntry::plain(fmt_num(v), Symbol { size, ..*base }) }
                 };
-                // Without a range every feature is drawn at one size: one row (#5809).
-                if min == max { vec![row(*min)] } else { vec![row(*min), row((min + max) / 2.0), row(*max)] }
+                // Without a range `scaled_size` can use, every feature is drawn at one size: one row (#5809).
+                if max > min && (max - min).is_finite() {
+                    vec![row(*min), row(min + (max - min) / 2.0), row(*max)]
+                } else {
+                    vec![row(*min)]
+                }
             }
         }
     }
@@ -5060,6 +5064,22 @@ pub fn labels_by_text(c: &LabelClass, ds: &Dataset) -> bool {
 mod tests {
     use super::*;
     use rustgis_data::{Field, Value};
+
+    /// Proportional Symbols list one row when the map draws every feature at one size, and the
+    /// middle of a very wide pair of ends is still between them (#5809).
+    #[test]
+    fn proportional_rows_follow_the_range_the_map_can_use() {
+        let sizes = |min: f64, max: f64| {
+            let base = Symbol::default_for(GeometryType::Point, 0);
+            let r = Renderer::Proportional { field: "v".into(), base, min_size: 4.0, max_size: 28.0, min, max };
+            r.legend().iter().map(|e| e.symbol.size).collect::<Vec<_>>()
+        };
+        let middle = 4.0 + 24.0 * 0.5_f32.sqrt();
+        for (min, max) in [(5.0, 5.0), (9.0, 1.0), (f64::NAN, 1.0), (-1e308, 1e308)] {
+            assert_eq!(sizes(min, max), [middle], "{min} to {max}");
+        }
+        assert_eq!(sizes(1.0e308, 1.5e308), [4.0, middle, 28.0]);
+    }
 
     /// The redactor reads `<Null>` as a body's start and cuts the notice there (#4220), so the
     /// refusal names the marker without brackets.
