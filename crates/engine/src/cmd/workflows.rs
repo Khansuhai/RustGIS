@@ -215,6 +215,8 @@ fn rows_read(s: &mut Session, command: &'static str, p: &Value, work: RowsWork) 
                 && was.name == l.name
                 && was.dataset.features.shares(&l.dataset.features)
                 && was.dataset.fields == l.dataset.fields
+                // Define Projection changes no row, but a definition query may measure lengths.
+                && was.dataset.coord_crs() == l.dataset.coord_crs()
                 && was.definition_query == l.definition_query =>
         {
             read?

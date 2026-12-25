@@ -7190,9 +7190,12 @@ mod tests {
             landed(&mut app);
             assert_eq!((app.workflow.rows_request.1, &app.workflow.result), (None, &Some(here)));
 
-            // Run by its id, such as by a shortcut, it goes there too.
+            // Run by its id, such as by a shortcut, it reads there too, but the pane didn't ask and
+            // shows nothing of it.
+            app.workflow.result = None;
             assert_eq!(app.run(command, asked.clone()).unwrap()["started"], name);
             landed(&mut app);
+            assert!(app.workflow.result.is_none() && app.workflow.error.is_none());
 
             // Another section, or another project, opened meanwhile shows nothing of it.
             run(&mut app, command, asked.clone());

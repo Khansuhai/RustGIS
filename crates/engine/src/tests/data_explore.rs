@@ -454,5 +454,10 @@ fn a_profile_and_an_exploration_read_ahead_land_as_read_here() {
         let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
         assert_eq!(error, "odd: the layer changed while its values were read: ask again");
         assert_eq!(said(&s, mark), [(error, None)]);
+
+        let read = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&control()).unwrap();
+        s.run("layer.defineProjection", &json!({"layer": "odd", "crs": "EPSG:3857"})).unwrap();
+        let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+        assert_eq!(error, "odd: the layer changed while its values were read: ask again");
     }
 }
