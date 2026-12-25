@@ -7213,11 +7213,15 @@ mod tests {
             app.reads_off_frame = true;
             app.workflow.section = section;
             app.follow_project_reads();
-            for answered in [true, false] {
+            // Answered, still read, and still read with another section shown meanwhile.
+            for (answered, away) in [(true, false), (false, false), (false, true)] {
                 run(&mut app, command, asked.clone());
                 if answered {
                     landed(&mut app);
                     assert!(app.workflow.result.is_some());
+                }
+                if away {
+                    app.workflow.section = "interop";
                 }
                 app.session.run("project.new", &json!({})).unwrap();
                 app.follow_project_reads();

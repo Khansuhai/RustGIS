@@ -2064,6 +2064,8 @@ pub fn profile_fields(ds: &Dataset) -> Result<Vec<FieldProfile>, crate::control:
                             min = min.min(x);
                             max = max.max(x);
                         }
+                        // Blank text is empty, as null is: the rule of the engine's
+                        // `table_stats::is_empty_text`, which its exploration counts by.
                         None if matches!(v, ValueRef::Text(t) if t.trim().is_empty()) => {}
                         None => left_out += 1,
                     }

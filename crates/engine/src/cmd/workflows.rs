@@ -156,7 +156,8 @@ pub fn commands() -> Vec<C> {
 }
 
 /// A value a numeric field's statistics leave out, by the rule of `table.statistics`' `skipped`:
-/// NaN, infinity or text that isn't a number. Blank text is empty, as null is.
+/// NaN, infinity or text that isn't a number. Blank text is empty, as null is. A profile counts by
+/// the same rule (`profile_fields` in the analysis crate): the two must stay the same.
 fn left_out(v: ValueRef<'_>) -> bool {
     v.as_f64().is_none() && !v.is_null() && !super::table_stats::is_empty_text(v)
 }
