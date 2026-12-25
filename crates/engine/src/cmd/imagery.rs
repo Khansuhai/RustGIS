@@ -105,7 +105,7 @@ pub fn commands() -> Vec<C> {
         ),
         C::new("raster.process", "Process", "Analyze › Raster", process).inputs(process_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Process", process_work)
-            .params(r#"{"layer": raster name|id, "operation": "clip"|"resample", "extent"?: [minLon, minLat, maxLon, maxLat] (clip; the view when omitted), "polygon"?: polygon layer (clip to its selected or all polygons; cells outside become no-data, or see-through in a raster with alpha or a three-band colour one without no-data), "selectedOnly"?: bool (clip to selected polygons when true, all when false), "factor"?: a whole number from 2 to 64 (resample: factor × factor pixels become one; one above the raster's smaller side in pixels is taken as that side; default 2; for another cell size use raster.project with cellSize), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
+            .params(r#"{"layer": raster name|id, "operation": "clip"|"resample", "extent"?: [minLon, minLat, maxLon, maxLat] (clip; the view when omitted), "polygon"?: polygon layer (clip to its selected or all polygons, less those its definition query hides; cells outside become no-data, or see-through in a raster with alpha or a three-band colour one without no-data), "selectedOnly"?: bool (clip to selected polygons when true, all when false), "factor"?: a whole number from 2 to 64 (resample: factor × factor pixels become one; one above the raster's smaller side in pixels is taken as that side; default 2; for another cell size use raster.project with cellSize), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("raster.mosaic", "Mosaic Rasters", "Analyze › Raster", raster_mosaic).inputs(mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).stays_in_project(mosaic_stays_in_project)
             .raster("Mosaic Rasters", mosaic_rasters_work)
             .params(
@@ -2985,6 +2985,8 @@ pub(crate) fn index_work(s: &Session, p: &Value) -> Result<super::workflows::Wor
 ///   - When omitted (`None` or `null`): For backward compatibility, clips to the selection if non-empty,
 ///     otherwise clips using all features.
 ///   - Non-boolean values are rejected with an explicit validation error.
+///   - Features the layer's definition query hides are left out in each case, as in the geoprocessing
+///     tools. A query that can't be read isn't applied, as on the map, and that is said.
 /// - **Per-Zone and Overlap Semantics**:
 ///   - Every polygon geometry (including multipart geometries) is already WGS 84 lon/lat.
 ///   - Polygon exterior rings and interior holes are strictly validated; invalid or failed holes reject
@@ -3038,6 +3040,18 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
             if rows.is_empty() {
                 return Err(format!("{pl}: has no features to clip by"));
             }
+            let mut query_notice = None;
+            let query = match rustgis_data::rows::Query::compile(l.definition_query.as_deref(), &l.dataset) {
+                Ok(query) => Some(query),
+                Err(e) => {
+                    use crate::notice_text::NoticeText;
+                    let detail = NoticeText::format("{layer}: {error}", [("layer", pl.to_string().into()), ("error", e.into())]);
+                    query_notice = NoticeText::unreadable_queries(1, vec![detail]);
+                    None
+                }
+            };
+            let env = rustgis_data::query::Env::default();
+            let mut hides_all = true;
             let mut polygons: Vec<Vec<Vec<Coord>>> = Vec::new();
             let mut failed_features = Vec::new();
             // In the system the layer holds its coordinates in, converted onto the raster's grid
@@ -3045,6 +3059,10 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
             let held = l.dataset.coord_crs();
             for &row in &rows {
                 let Some(f) = l.dataset.features.row(row) else { continue };
+                if query.as_ref().is_some_and(|q| !q.matches(&l.dataset, row, &env)) {
+                    continue;
+                }
+                hides_all = false;
                 match f.geometry() {
                     Some(Geometry::Polygon(polys)) => match rasterops::validated_polygon_parts(polys) {
                         Ok(transformed) => {
@@ -3060,11 +3078,20 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                     }
                 }
             }
+            if hides_all {
+                return Err(format!("{pl}: its definition query hides every feature the tool would read"));
+            }
+            // What a run that fails had to say goes with its error.
+            let query_said = query_notice.as_ref().map(crate::notice_text::NoticeText::english);
+            let with_query = move |e: String| match &query_said {
+                Some(said) => format!("{e} ({said})"),
+                None => e,
+            };
             if polygons.is_empty() {
                 if let Some((first_id, first_err)) = failed_features.first() {
-                    return Err(format!("{pl}: has no valid polygon geometries (feature {first_id}: {first_err})"));
+                    return Err(with_query(format!("{pl}: has no valid polygon geometries (feature {first_id}: {first_err})")));
                 }
-                return Err(format!("{pl}: has no valid polygon geometries"));
+                return Err(with_query(format!("{pl}: has no valid polygon geometries")));
             }
             if !failed_features.is_empty() {
                 log::warn!("{pl}: {} feature(s) failed polygon validation during clipping", failed_features.len());
@@ -3074,9 +3101,13 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                 let r = r.read()?;
                 let mut failed_parts = Vec::new();
                 let (cols, rows, mask) = rasterops::polygon_mask_in(&r, held, &polygons, &mut failed_parts)
-                    .map_err(|e| format!("{pl}: {e}"))?
+                    .map_err(|e| with_query(format!("{pl}: {e}")))?
                     .ok_or_else(|| {
-                        format!("no cell of {} falls inside {pl} ({} polygon part(s) failed raster projection)", r.name, failed_parts.len())
+                        with_query(format!(
+                            "no cell of {} falls inside {pl} ({} polygon part(s) failed raster projection)",
+                            r.name,
+                            failed_parts.len()
+                        ))
                     })?;
                 let clipped = clip_window(&r, cols, rows, Some(&mask), None, out)?;
                 // Each a loss with its code: said as a notice once the clip is added, and kept in the
@@ -3097,10 +3128,15 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                         ),
                     ));
                 }
-                let messages: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
+                // The query's is said on its own: its text is translated where it is shown.
+                let messages: Vec<String> =
+                    query_notice.iter().map(crate::notice_text::NoticeText::english).chain(notes.iter().map(|n| n.text.clone())).collect();
                 let extra = (!messages.is_empty()).then(|| json!({"messages": messages}));
-                let then: Option<super::workflows::Then> = (!notes.is_empty()).then(|| {
+                let then: Option<super::workflows::Then> = (!messages.is_empty()).then(|| {
                     Box::new(move |s: &mut Session, _: &mut Value| {
+                        if let Some(notice) = query_notice {
+                            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+                        }
                         for note in notes {
                             s.say(note);
                         }
