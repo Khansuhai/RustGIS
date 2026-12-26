@@ -1324,10 +1324,9 @@ fn a_failed_bring_back_is_undone_whole_and_can_be_tried_again() {
     let mut copy = home.map().layer(hc).unwrap().clone();
     copy.id = home.map().layers.iter().map(|l| l.id).max().unwrap() + 1;
     copy.name = "Cities again".into();
-    let copy_id = copy.id;
+    // In the order a return writes them.
+    let (first, second) = (hc, copy.id);
     home.map_mut().layers.push(copy);
-    let first = home.map().layers.iter().map(|l| l.id).find(|id| [hc, copy_id].contains(id)).unwrap();
-    let second = if first == hc { copy_id } else { hc };
     home.map_mut().layer_mut(second).unwrap().dataset.hold_in(Crs::from_epsg(8857).unwrap()).unwrap();
     let (_, out) = package(&mut home, &json!({"name": "Day", "extent": AREA})).unwrap();
     let mut a = phone(&temp, &out, "a");
