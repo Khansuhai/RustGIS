@@ -332,12 +332,68 @@ fn says_place(n: &Node, read: &Geometry) -> bool {
         "lat" => return number(|at| at.y),
         "long" | "lon" => return number(|at| at.x),
         "Point" => {
-            // Such as an altitude.
-            let more = |c: Node| c.is_element() && !matches!(local(&c), "lat" | "long" | "lon") && holds_something(&c);
-            if n.children().any(more) {
+            let Geometry::Point(at) = read else {
+                return false;
+            };
+            // Every populated child must say its part of `at`: an altitude or another
+            // coordinate with a different value carries more than `at`.
+            let extra = n.children().filter(Node::is_element).any(|c| {
+                if !holds_something(&c) {
+                    return false;
+                }
+                match local(&c) {
+                    "lat" => text_of(&c).parse() != Ok(at.y),
+                    "long" | "lon" => text_of(&c).parse() != Ok(at.x),
+                    _ => true,
+                }
+            });
+            if extra {
                 return false;
             }
             w3c_point(n, &mut excess).ok().flatten()
+        }
+        "where" => {
+            let is_geometry = |d: &Node| d.is_element() && matches!(local(d), "Point" | "LineString" | "Polygon" | "Envelope");
+            let mut gmls = n.descendants().filter(is_geometry);
+            let Some(gml) = gmls.next() else {
+                return false;
+            };
+            if gmls.next().is_some() {
+                return false;
+            }
+            let coords = n
+                .descendants()
+                .filter(|d| {
+                    d.is_element()
+                        && matches!(local(d), "pos" | "posList" | "lowerCorner" | "upperCorner" | "coordinates" | "coord")
+                        && holds_something(d)
+                })
+                .count();
+            let expected_coords = match local(&gml) {
+                "Point" | "LineString" => 1,
+                "Polygon" => {
+                    if gml.descendants().filter(|d| d.is_element() && local(d) == "exterior").count() != 1 {
+                        return false;
+                    }
+                    1 + gml.descendants().filter(|d| d.is_element() && local(d) == "interior").count()
+                }
+                _ => {
+                    let single = |name: &str| {
+                        gml.descendants()
+                            .find(|d| d.is_element() && local(d) == name)
+                            .and_then(|p| lat_lons(&text_of(&p)))
+                            .is_some_and(|pts| pts.len() == 1)
+                    };
+                    if !single("lowerCorner") || !single("upperCorner") {
+                        return false;
+                    }
+                    2
+                }
+            };
+            if coords != expected_coords {
+                return false;
+            }
+            place_in(n, &mut holes, &mut excess).ok()
         }
         _ => place_in(n, &mut holes, &mut excess).ok(),
     };
@@ -402,10 +458,10 @@ fn field_loss<'a>(
 /// value of a field (see [`field_loss`]), a category's `label` of its own and the `scheme` or
 /// `domain` it is from, a link's `title`, and a second place, such as a `polygon` beside the `point`
 /// that is read. One that says the place that is read, `at`, is the same place given twice, which
-/// feeds do in more than one of the spellings, and not a second one. Attributes that say how a value is written aren't counted: Atom calls a link's
-/// `type`, `hreflang` and `length` hints about what is at its address (RFC 4287, 4.2.7), and
-/// RSS's `isPermaLink` says how to read the `guid`, whose text is kept. An Atom entry is an item
-/// here too, as in the notices beside this one.
+/// feeds do in more than one of the spellings, and not a second one. Attributes that say how a
+/// value is written aren't counted: Atom calls a link's `type`, `hreflang` and `length` hints about
+/// what is at its address (RFC 4287, 4.2.7), and RSS's `isPermaLink` says how to read the `guid`,
+/// whose text is kept. An Atom entry is an item here too, as in the notices beside this one.
 fn count_left_out<'a>(item: &Node<'a, '_>, at: &Geometry, picked: &Picked<'a, '_>, left_out: &mut LeftOut) {
     // The place `place` reads, found once for the item: the first it has of `FIRST_PLACES`.
     let placed = FIRST_PLACES.into_iter().find(|n| item.children().any(|e| e.is_element() && local(&e) == *n));
@@ -430,11 +486,10 @@ fn count_left_out<'a>(item: &Node<'a, '_>, at: &Geometry, picked: &Picked<'a, '_
         }
     };
     // Which W3C elements `place` reads: a `geo:Point`, or else the latitude and longitude, a `lon`
-    // only without a `long`.
-    let has = |name: &str| child(item, name).is_some();
-    let w3c_read = if has("Point") {
+    // only without a populated `long`.
+    let w3c_read = if child(item, "Point").is_some() {
         &["Point"][..]
-    } else if has("long") {
+    } else if child_text(item, "long").is_some() {
         &["lat", "long"]
     } else {
         &["lat", "lon"]
@@ -961,9 +1016,14 @@ mod tests {
             (point("45", "-110") + &lat("46"), "lat on 1 item"),
             (lat("45") + "<geo:long>-110</geo:long>" + &lat("45.0"), ""),
             (lat("45") + "<geo:long>-110</geo:long>" + &lat("46"), "second lat on 1 item"),
+            // An empty `long` falls back to `lon`, so a second `lon` is `second lon`.
+            (lat("45") + "<geo:long/><geo:lon>-110</geo:lon><geo:lon>-111</geo:lon>", "second lon on 1 item"),
             // A comment inside a number, and an empty `long` before a `lon`, as the reader reads them.
             (point("45", "-110") + &point("4<!--x-->5", "-110"), ""),
             (point("45", "-110") + &point("45", "</geo:long><geo:lon>-110</geo:lon><geo:long>"), ""),
+            (point("45", "-110") + &point("45", "-110</geo:long><geo:lon>-110.0</geo:lon><geo:long>"), ""),
+            (point("45", "-110") + &point("45", "-110</geo:long><geo:lon>-111</geo:lon><geo:long>"), "second Point on 1 item"),
+            (point("45", "-110") + &point("45", "-110</geo:long><geo:lat>46</geo:lat><geo:long>"), "second Point on 1 item"),
             (point("45", "-110") + &point("45", "-110</geo:long><geo:alt>9</geo:alt><geo:long>"), "second Point on 1 item"),
         ] {
             assert_eq!(
@@ -984,6 +1044,13 @@ mod tests {
             (gml("Point", "45 -110"), ""),
             (gml("Point", "45 -110 46 -110"), "where on 1 item"),
             (gml("Point", "45 -110").replace("<g:pos>", "<g:name>Home</g:name><g:pos>"), ""),
+            (
+                "<georss:where><g:Point xmlns:g='http://www.opengis.net/gml'><g:pos>45 -110</g:pos></g:Point>\
+                 <g:Point xmlns:g='http://www.opengis.net/gml'><g:pos>46 -111</g:pos></g:Point></georss:where>"
+                    .to_string(),
+                "where on 1 item",
+            ),
+            (gml("Point", "45 -110").replace("</g:pos>", "</g:pos><g:pos>46 -111</g:pos>"), "where on 1 item"),
         ] {
             assert_eq!(said(&beside), lost, "{beside}");
         }
