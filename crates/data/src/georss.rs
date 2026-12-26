@@ -7,7 +7,6 @@
 //! can't be read are skipped and counted; unreadable polygon holes are omitted and counted.
 
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use roxmltree::{Node, NodeId, ParsingOptions};
@@ -324,9 +323,23 @@ fn has_unread_category(c: &Node, categories: &HashSet<&str>) -> bool {
     })
 }
 
-/// Where an element that gives a place says it is (its text, when that isn't coordinates) and what
-/// it is in GML, to tell whether two say the same place.
-fn place_said<'a>(n: &Node<'a, '_>) -> (std::result::Result<Vec<Coord>, String>, Option<&'a str>) {
+/// The words of an element, as [`walk`] reads it, each from one text node, so that a latitude and
+/// a longitude in elements of their own don't run together.
+fn words(n: &Node) -> Vec<String> {
+    let mut found = Vec::new();
+    walk(*n, 0, &mut |d| {
+        if d.is_text() {
+            let parts = d.text().unwrap_or_default().split(|c: char| c.is_whitespace() || c == ',');
+            found.extend(parts.filter(|t| !t.is_empty()).map(str::to_string));
+        }
+        false
+    });
+    found
+}
+
+/// Where an element that gives a place says it is, a number by its value and any other word as it
+/// is written, and what it is in GML, to tell whether two say the same place.
+fn place_said<'a>(n: &Node<'a, '_>) -> (Vec<std::result::Result<f64, String>>, Option<&'a str>) {
     let mut gml = None;
     walk(*n, 0, &mut |d| {
         if d.is_element() && matches!(local(&d), "Point" | "LineString" | "Polygon" | "Envelope") {
@@ -334,8 +347,20 @@ fn place_said<'a>(n: &Node<'a, '_>) -> (std::result::Result<Vec<Coord>, String>,
         }
         gml.is_some()
     });
-    let text = bounded_text(n);
-    (lat_lons(&text).ok_or(text), gml)
+    (words(n).into_iter().map(|w| w.parse().map_err(|_| w)).collect(), gml)
+}
+
+/// Whether a W3C Basic Geo element says nothing but the point at `at`, or its part of it.
+fn says_point(n: &Node, at: Coord) -> bool {
+    let is = |n: &Node, value: f64| matches!(words(n).as_slice(), [w] if w.parse() == Ok(value));
+    match local(n) {
+        "Point" => {
+            let long = child(n, "long").or_else(|| child(n, "lon"));
+            words(n).len() == 2 && child(n, "lat").is_some_and(|c| is(&c, at.y)) && long.is_some_and(|c| is(&c, at.x))
+        }
+        "lat" => is(n, at.y),
+        _ => is(n, at.x),
+    }
 }
 
 /// What is lost of an element of a field's kind, as the notice names it. One that was picked
@@ -395,12 +420,13 @@ fn field_loss<'a>(
 /// that aren't read and hold something (`elev`, `author`, `enclosure` and the like), another
 /// value of a field (see [`field_loss`]), a category's `label` of its own and the `scheme` or
 /// `domain` it is from, a link's `title`, and a second place: of another kind, such as a `polygon`
-/// beside the `point` that is read, or of the same kind somewhere else. A W3C point beside a
-/// `point` is the same place given twice, which feeds do, and not a second one. Attributes that say
-/// how a value is written (`type`, `hreflang`, `length`, `isPermaLink`) are on most ordinary feeds
-/// and tell nothing of the item, so they aren't counted. An Atom entry is an item here too, as in
-/// the notices beside this one.
-fn count_left_out<'a>(item: &Node<'a, '_>, picked: &Picked<'a, '_>, left_out: &mut LeftOut) {
+/// beside the `point` that is read, or of the same kind somewhere else. A W3C point at the point
+/// that is read (`at`, when a point is) is the same place given twice, which feeds do, and not a
+/// second one. Attributes that say how a value is written aren't counted: Atom calls a link's
+/// `type`, `hreflang` and `length` hints about what is at its address (RFC 4287, 4.2.7), and
+/// RSS's `isPermaLink` says how to read the `guid`, whose text is kept. An Atom entry is an item
+/// here too, as in the notices beside this one.
+fn count_left_out<'a>(item: &Node<'a, '_>, at: Option<Coord>, picked: &Picked<'a, '_>, left_out: &mut LeftOut) {
     // The place `place` reads, found once for the item: the first it has of `FIRST_PLACES`.
     let placed = FIRST_PLACES.into_iter().find(|n| item.children().any(|e| e.is_element() && local(&e) == *n));
     let used: HashMap<NodeId, &str> = [&picked.title, &picked.link, &picked.description, &picked.date, &picked.id]
@@ -423,9 +449,17 @@ fn count_left_out<'a>(item: &Node<'a, '_>, picked: &Picked<'a, '_>, left_out: &m
             seen.insert(name);
         }
     };
-    // The first element of each place's name, the one `place` reads, and what it says once a second
-    // is met.
-    let mut first_places: HashMap<&str, (Node, Option<_>)> = HashMap::new();
+    // Which W3C elements `place` reads: a `geo:Point`, or else the latitude and longitude, a `lon`
+    // only without a `long`.
+    let has = |name: &str| child(item, name).is_some();
+    let w3c_read = if has("Point") {
+        &["Point"][..]
+    } else if has("long") {
+        &["lat", "long"]
+    } else {
+        &["lat", "lon"]
+    };
+    let mut first_places: HashMap<&str, Node> = HashMap::new();
     for c in item.children().filter(Node::is_element) {
         let name = local(&c);
         let own = |a: &str| c.attribute(a).map(str::trim).filter(|v| !v.is_empty());
@@ -434,26 +468,25 @@ fn count_left_out<'a>(item: &Node<'a, '_>, picked: &Picked<'a, '_>, left_out: &m
             continue;
         }
         if PLACE_ELEMENTS.contains(&name) {
-            let second = placed.is_some_and(|p| name != p && !(p == "point" && GEO_ELEMENTS.contains(&name)));
-            if second && holds_something(&c) {
-                record(Cow::Borrowed(name));
+            let first = first_places.get(name).copied();
+            first_places.entry(name).or_insert(c);
+            // The first element of a kind `place` reads is read; another may say the same place.
+            let reads = placed.map_or(w3c_read.contains(&name), |p| p == name);
+            if (reads && first.is_none()) || !holds_something(&c) {
+                continue;
             }
-            if placed.map_or(GEO_ELEMENTS.contains(&name), |p| p == name) {
-                match first_places.entry(name) {
-                    Entry::Vacant(first) => {
-                        first.insert((c, None));
-                    }
-                    Entry::Occupied(mut first) if holds_something(&c) => {
-                        let (first, said) = first.get_mut();
-                        if *said.get_or_insert_with(|| place_said(first)) != place_said(&c) {
-                            record(Cow::Owned(format!("second {name}")));
-                        }
-                    }
-                    Entry::Occupied(_) => {}
-                }
+            let same = if GEO_ELEMENTS.contains(&name) {
+                at.is_some_and(|at| says_point(&c, at))
+            } else {
+                reads && first.is_some_and(|f| place_said(&f) == place_said(&c))
+            };
+            if !same {
+                record(if reads { Cow::Owned(format!("second {name}")) } else { Cow::Borrowed(name) });
             }
         } else if name == "category" || name == "link" || [TITLE, DESCRIPTION, DATE, ID].iter().any(|f| f.contains(&name)) {
             let loss = field_loss(&c, picked, &used, &categories);
+            // Only a link that isn't read is `link` here: what is lost of one that is read has a
+            // name of its own, unless it is text beside its address.
             let link_lost = loss.as_deref() == Some("link");
             if let Some(loss) = loss {
                 record(loss);
@@ -470,8 +503,8 @@ fn count_left_out<'a>(item: &Node<'a, '_>, picked: &Picked<'a, '_>, left_out: &m
                 }
             }
             // A link left out is said whole, and its title with it.
-            let read = |t: &str| [&picked.title, &picked.link].into_iter().flatten().any(|(_, v)| v == t);
-            if name == "link" && !link_lost && !nil(&c) && own("title").is_some_and(|t| !read(t)) {
+            let is_read = |t: &str| [&picked.title, &picked.link].into_iter().flatten().any(|(_, v)| v == t);
+            if name == "link" && !link_lost && !nil(&c) && own("title").is_some_and(|t| !is_read(t)) {
                 record(Cow::Borrowed("link title"));
             }
         } else if holds_something(&c) {
@@ -510,8 +543,9 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
                 };
                 if let Some(ds) = layers.get_mut(i) {
                     let picked = pick(&item);
+                    let at = if let Geometry::Point(at) = g { Some(at) } else { None };
                     ds.push_next(Some(g), attrs(&picked));
-                    count_left_out(&item, &picked, &mut left_out);
+                    count_left_out(&item, at, &picked, &mut left_out);
                 }
             }
             Ok(None) => without += 1,
@@ -766,7 +800,7 @@ mod tests {
     /// What a one-item feed's feature holds, and what its notice lists (empty without a notice).
     fn one(body: &str) -> (Vec<Value>, String) {
         let xml = format!(
-            r#"<rss xmlns:georss="http://www.georss.org/georss" xmlns:media="http://search.yahoo.com/mrss/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><channel><item>{body}<georss:point>45 -110</georss:point></item></channel></rss>"#
+            r#"<rss xmlns:georss="http://www.georss.org/georss" xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#" xmlns:media="http://search.yahoo.com/mrss/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><channel><item>{body}<georss:point>45 -110</georss:point></item></channel></rss>"#
         );
         let (layer, report) = read("f.rss", xml.as_bytes()).unwrap().remove(0);
         let mut said = String::new();
@@ -944,6 +978,32 @@ mod tests {
         let at = |lat: f64| format!("<geo:Point><geo:lat>{lat}</geo:lat> <geo:long>-110</geo:long></geo:Point>");
         assert_eq!(w3c(&(at(45.0) + &at(46.0))), ["w: GeoRSS details this reader doesn't keep were left out: second Point on 1 item"]);
         assert!(w3c(&(at(45.0) + &at(45.0))).is_empty());
+        // Two elements side by side, whose text would run together.
+        let point = |lat: &str, long: &str| format!("<geo:Point><geo:lat>{lat}</geo:lat><geo:long>{long}</geo:long></geo:Point>");
+        let lat = |lat: &str| format!("<geo:lat>{lat}</geo:lat>");
+        for (item, lost) in [
+            (point("45", "-110") + &point("45.0", "-110"), ""),
+            (point("1", "23") + &point("12", "3"), "second Point on 1 item"),
+            (point("45", "-110") + &lat("45.0"), ""),
+            (point("45", "-110") + &lat("46"), "lat on 1 item"),
+            (lat("45") + "<geo:long>-110</geo:long>" + &lat("45.0"), ""),
+            (lat("45") + "<geo:long>-110</geo:long>" + &lat("46"), "second lat on 1 item"),
+        ] {
+            assert_eq!(
+                w3c(&item).join("").trim_start_matches("w: GeoRSS details this reader doesn't keep were left out: "),
+                lost,
+                "{item}"
+            );
+        }
+        // Beside the point that is read, W3C elements say it once more or a place of their own.
+        for (beside, lost) in [
+            (point("45.0", "-110"), ""),
+            (lat("45") + "<geo:lon>-110.0</geo:lon>", ""),
+            (lat("46") + "<geo:long>-110</geo:long>", "lat on 1 item"),
+            (point("46", "-110"), "Point on 1 item"),
+        ] {
+            assert_eq!(said(&beside), lost, "{beside}");
+        }
         let gml = |kind: &str, at: &str| {
             format!("<georss:where><g:{kind} xmlns:g='http://www.opengis.net/gml'><g:pos>{at}</g:pos></g:{kind}></georss:where>")
         };
