@@ -1221,17 +1221,17 @@ mod tests {
 <Placemark><LineString><coordinates/></LineString></Placemark><Placemark/></kml>"#;
         let repeated = "a: 1 repeated ExtendedData entries in 1 placemarks were left out";
         let skipped = |n: usize| format!("a: {n} placemarks without a geometry RustGIS draws were skipped");
-        let heights = "a lines: 1 feature had Z or M values (heights or measures), which were dropped: RustGIS keeps x and y only, so exports won't have them";
+        let heights = format!("a lines: {}", crate::zm_note(Some(1)));
         let said = |r: &ReadReport| r.messages.texts().map(str::to_string).collect::<Vec<_>>();
         let layers = read("a.kml", mixed.as_bytes()).unwrap();
         let [points, lines] = layers.as_slice() else { panic!("{} layers", layers.len()) };
         assert_eq!((said(&points.report), points.report.skipped), (vec![skipped(2), repeated.into()], 2));
-        assert_eq!(said(&lines.report), [heights]);
+        assert_eq!(said(&lines.report), [heights.as_str()]);
         // The line without coordinates isn't the points layer's; the placemark with nothing is anyone's.
         let alone = points.report.alone.as_deref().unwrap();
         assert_eq!((said(alone), alone.skipped), (vec![skipped(1), repeated.into()], 1));
         let alone = lines.report.alone.as_deref().unwrap();
-        assert_eq!((said(alone), alone.skipped), (vec![skipped(2), repeated.into(), heights.into()], 2));
+        assert_eq!((said(alone), alone.skipped), (vec![skipped(2), repeated.into(), heights], 2));
 
         let one = read("a.kml", b"<kml><Placemark><Point><coordinates>1,2 3,4</coordinates></Point></Placemark></kml>").unwrap();
         assert!(one.len() == 1 && one[0].report.alone.is_none());

@@ -583,8 +583,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Svalbard's wider zones included). Another system is refused while MGRS labels are on, and a UTM
   zone typed as WKT or a PROJ string isn't read as one; a switch to a graticule turns them off. A
   square is named where all of its label fits in it, clear of the edge labels: a frame too small
-  for one names none, and nor does a frame north of 84° N or south of 80° S, where MGRS leaves
-  UTM for the polar grids (UPS), though its lines are drawn. Across the Equator, the squares on the other side are named as MGRS names
+  for one names none. A frame centred north of 84° N or south of 80° S, where MGRS leaves UTM
+  for the polar grids (UPS), is drawn in the UPS grid of that pole, unless a UTM zone is typed or
+  the map is in one, and its squares are named by the half's letter and their own letters, such as
+  `Z AH`. Across the Equator, the squares on the other side are named as MGRS names
   them there. On a frame across a zone's edge, only the zone the grid is in has its squares named,
   as the lines past its edge are that zone's eastings and northings carried on, not the next
   zone's. From a command: `layout.update={"element":1,"grid":{"type":"measured","mgrs":true}}`. A
@@ -1276,6 +1278,18 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     line is spread, and `layout.addElement` and `layout.update` say so. Scripts set
     `"align": "justify"`.
 
+  - **Read marks** (#5198) draws parts of a text in a look of their own: `**bold**`, `*italic*`
+    and `{color=#A8431F}a colour{/color}` (`#RRGGBB`, or `#RRGGBBAA` with its opacity). The marks
+    aren't drawn. They nest and may span lines, but stars don't reach across the ends of a colour.
+    A star next to a space on its inner side is no mark (`2 * 3`), a mark without its other end is
+    drawn as typed, and a backslash draws the star or backslash after it as it is (`\*`, `\\`).
+    Dynamic text is filled in after the marks are read, so a star in a value it shows is
+    drawn. Wrapping, justifying, case, outline and hatch work on the marked parts; a halo keeps the
+    text's one colour. Every part has the text's size: `{size=…}` isn't read, nor any other word, and
+    `layout.addElement` and `layout.update` say which marks in braces are drawn as typed. PDF and
+    SVG keep each part as text. It is off by default. Scripts set `"markup": true`. A project with
+    such a text needs this release or a later one to open.
+
   Scripts give the family's name: `"font": "Garamond"`, with `"fallback": "serif"` if wanted;
   `labels.fonts` lists the installed families. The project keeps the name, never a file. A PDF
   sets its text in the letters' own outlines, so it shows the family wherever it is opened, and
@@ -1377,7 +1391,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Right-click** an element to select it and open a menu of Duplicate, Delete, the four Arrange
   steps and, on a map frame, **Zoom Frame** (the map view's extent, as a double-click does).
 - **Arrange**: elements later in the layout are drawn over earlier ones, and a click picks the one
-  on top. Under Duplicate and Delete, **Bring to Front** and **Send to Back** put the selected
+  on top. An unrotated, unfilled rectangle drawn round other elements, such as a page frame or
+  neatline, lets clicks through to what lies inside it while staying selectable along its border.
+  Under Duplicate and Delete, **Bring to Front** and **Send to Back** put the selected
   element over or under every other, and **Bring Forward** and **Send Backward** move it one
   place, to put a legend over a map frame, say. A locked element keeps its place. From a command:
   `layout.arrange={"element":4,"to":"front"}` (`front`, `forward`, `backward` or `back`).

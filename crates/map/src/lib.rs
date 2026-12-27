@@ -76,6 +76,7 @@ pub struct LockedPlace {
     pub lines: u8,
 }
 
+use rustgis_data::crs_block::CrsBlock;
 use rustgis_data::raster::Crs;
 use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent};
@@ -180,6 +181,13 @@ pub struct ExtentPieces {
     copy: source::SourceLayer,
     src: std::sync::Arc<dyn rustgis_data::source::FeatureSource>,
     req: rustgis_data::source::Request,
+}
+
+/// A streamed layer to read whole a piece at a time ([`Layer::whole_pieces`]): its opened source.
+#[derive(Clone)]
+pub struct WholePieces {
+    copy: source::SourceLayer,
+    src: std::sync::Arc<dyn rustgis_data::source::FeatureSource>,
 }
 
 /// What a whole read of a layer's source ([`Layer::load_all_counted`]) couldn't read.
@@ -811,6 +819,7 @@ impl Layer {
             self.dataset.crs = info.coordinate_system();
             // The new source's Z and M, which reading it drops (see `Dataset::zm_dropped`).
             self.dataset.zm_dropped = info.zm_dropped;
+            self.dataset.crs_block = CrsBlock::read_again(self.dataset.crs_block.as_ref(), info.crs_block.clone());
         }
         self.dataset.source = src.linked_file().map(String::from);
         self.source = Some(src);
@@ -884,6 +893,7 @@ impl Layer {
             self.dataset.geometry_type = info.geometry_type;
             self.dataset.crs = info.coordinate_system();
             self.dataset.zm_dropped = info.zm_dropped;
+            self.dataset.crs_block = CrsBlock::read_again(self.dataset.crs_block.as_ref(), info.crs_block.clone());
             if let Some(removed) = removed {
                 source.saw_read_notes(&[removed.into()]);
             }
@@ -1587,6 +1597,52 @@ impl Layer {
         Ok(Self::counted_report(read).1)
     }
 
+    /// Opens a streamed layer to read its whole source a piece at a time
+    /// ([`Layer::visit_whole_pieces`]), returning the handle and an empty schema dataset named
+    /// and typed as the layer is. Returns `None` when the layer is not streamed, is remote,
+    /// declares no geometry type, or cannot stream chunks.
+    pub fn whole_pieces(&self) -> Result<Option<(WholePieces, Dataset)>, String> {
+        let Some(copy) = self.open_source()? else { return Ok(None) };
+        let Some(src) = copy.source_handle() else { return Ok(None) };
+        if src.info().geometry_type == GeometryType::None || src.remote().is_some() || (!src.visits_chunks() && !src.visits_extent_chunks())
+        {
+            return Ok(None);
+        }
+        let empty = rustgis_data::source::extent_dataset(src.as_ref(), Vec::new()).map_err(|e| e.with_context(&src.info().name))?;
+        let (schema, _) = self.read_source_kept(&copy, None, || Ok((empty, rustgis_data::ReadReport::default())))?;
+        Ok(Some((WholePieces { copy, src }, schema)))
+    }
+
+    /// Reads `pieces` ([`Layer::whole_pieces`]) a piece at a time, each given to `visit` as
+    /// [`Layer::load_all_counted`] would have held its rows ([`rustgis_data::source::visit_whole`]),
+    /// none kept, pieces of about `bytes`. Returns what the read couldn't read, as
+    /// `load_all_counted` says it. An error of `visit`'s is returned as it is.
+    pub fn visit_whole_pieces(
+        &self,
+        pieces: &WholePieces,
+        bytes: usize,
+        visit: &mut dyn FnMut(Dataset) -> Result<(), String>,
+    ) -> Result<Unreadable, String> {
+        let WholePieces { copy, src } = pieces;
+        let mut failed = None;
+        let read = rustgis_data::source::visit_whole(src, bytes, &mut |piece| {
+            let (piece, _) = self
+                .read_source_kept(copy, None, || Ok((piece, rustgis_data::ReadReport::default())))
+                .map_err(rustgis_data::DataError::Format)?;
+            visit(piece).map_err(|e| {
+                failed = Some(e);
+                rustgis_data::DataError::Cancelled
+            })
+        });
+        let report = match (read, failed) {
+            (Err(_), Some(e)) => return Err(e),
+            (read, _) => read.map_err(|e| e.with_context(&src.info().name))?,
+        };
+        let empty = rustgis_data::source::extent_dataset(src.as_ref(), Vec::new()).map_err(|e| e.with_context(&src.info().name))?;
+        let read = self.read_source_kept(copy, None, || Ok((empty, report)))?;
+        Ok(Self::counted_report(read).1)
+    }
+
     fn counted_report((ds, report): (Dataset, rustgis_data::ReadReport)) -> (Dataset, Unreadable) {
         // materialize also puts the typed date diagnostics in messages. Existing consumers
         // give them their own export wording, so preserve only the other messages here.
@@ -1660,7 +1716,7 @@ impl Layer {
             };
         }
         ds.source = self.dataset.source.clone();
-        ds.crs_block = self.dataset.crs_block.clone();
+        ds.crs_block = CrsBlock::read_again(self.dataset.crs_block.as_ref(), ds.crs_block.take());
         Ok((ds, report))
     }
 
@@ -1706,7 +1762,7 @@ impl Layer {
         // (A source declaring no geometry type takes its first geometry's when exported, as a
         // whole read does.)
         ds.source = self.dataset.source.clone();
-        ds.crs_block = self.dataset.crs_block.clone();
+        ds.crs_block = CrsBlock::read_again(self.dataset.crs_block.as_ref(), info.crs_block.clone());
         Ok(Some((src, ds)))
     }
 
@@ -2836,7 +2892,8 @@ impl Layer {
     /// selected and no failed read on either side. A layer with a selection is read again, as before Undo kept rows:
     /// what it selects after Undo is left to the read. `live` is left emptied
     /// ([`Layer::empty_read_rows`]), as an Undo step holds it. Returns whether the rows were taken;
-    /// otherwise the view is read again. A different definition query, projection or datum grid
+    /// otherwise the view is read again, and a source of the same opening takes `live`'s count, which
+    /// Save Edits may have changed since. A different definition query, projection or datum grid
     /// is taken from here as when it is changed, by reading again where that needs it.
     pub fn take_read_rows(&mut self, live: &mut Layer) -> bool {
         let reads_as = match (&self.source, &live.source) {
@@ -2862,6 +2919,13 @@ impl Layer {
             || failed(self)
             || failed(live)
         {
+            // The rows aren't taken, but the file has the rows it had just before.
+            if self.replacement_rev == live.replacement_rev
+                && let (Some(restored), Some(read)) = (&mut self.source, &live.source)
+                && restored.same_opening(read)
+            {
+                restored.take_counts(read);
+            }
             return false;
         }
         std::mem::swap(&mut self.source, &mut live.source);
@@ -10379,6 +10443,7 @@ mod tests {
             indexed: true,
             notes: Default::default(),
             zm_dropped: false,
+            crs_block: None,
         };
         let src: Box<dyn FeatureSource> = Box::new(RemoteExtent(info, remote::file(url)));
         let layer = Layer::new_streamed(1, source::SourceLayer::from_path(url, None, src));
