@@ -146,12 +146,12 @@ fn the_export_features_tool_can_set_the_selection_aside() {
     }
 }
 
-/// A keyless in-place source (`numbers_rows() == true`) numbers rows after applying its definition
-/// query, so view feature ids do not match the unnarrowed full-source traversal. Selected-only
-/// export refuses instead of writing the wrong feature, while unnarrowed or all-features exports
-/// keep working with the expected feature identities.
+/// A keyless in-place source (`numbers_rows() == true`) numbers rows per query (including after
+/// spatial view filtering or a definition query), so view feature ids do not match an unnarrowed
+/// full-source traversal. Selected-only export refuses instead of writing the wrong feature, while
+/// all-features export still succeeds with the expected feature identities.
 #[test]
-fn keyless_narrowed_in_place_selected_export_is_refused() {
+fn keyless_in_place_selected_export_is_refused() {
     use rustgis_data::source::{Applied, Batch, FeatureSource, Narrowed, Request, SourceInfo};
 
     let dir = Files::new();
@@ -193,35 +193,27 @@ fn keyless_narrowed_in_place_selected_export_is_refused() {
     }
 
     let mut s = Session::new(Project::default());
-    let src = rustgis_map::source::SourceLayer::from_path(&seed.display().to_string(), None, Box::new(Numbered(rows_matching(&|_| true))));
+    let src = rustgis_map::source::SourceLayer::from_path(seed.display().to_string(), None, Box::new(Numbered(rows_matching(&|_| true))));
     let id = s.map_mut().add_streamed("Numbered", src);
-    // Query removes row n=0, so the narrowed view numbers n=1 as id 0 and n=2 as id 1.
-    s.map_mut().layer_mut(id).unwrap().definition_query = Some("n >= 1".into());
     let v = super::view_of(&mut s, rustgis_geom::Extent::new(-1.0, -1.0, 5.0, 2.0));
-    crate::render::render_png(s.map_mut(), &v).unwrap();
-    // Select displayed row for n=2 (renumbered id 1, which is n=1 in the unnarrowed source).
-    let row_two = layer_numbers(&s, id).iter().position(|n| *n == 2).unwrap();
-    s.map_mut().layer_mut(id).unwrap().selection = vec![row_two];
 
-    let refused_path = dir.path().join("refused.geojson");
-    let err = s.run("share.exportLayer", &json!({"layer": id, "path": refused_path, "selectedOnly": true})).unwrap_err();
-    assert!(err.contains("keyless source numbers rows after its definition query"), "{err}");
-    assert!(!refused_path.exists());
+    // Both with a definition query and without one (spatial view filtering can also renumber rows),
+    // selected-only export refuses rather than matching renumbered ids against the full source.
+    for (tag, query, expected_all) in [("query", Some("n >= 1"), vec![1, 2, 3]), ("plain", None, vec![0, 1, 2, 3])] {
+        s.map_mut().layer_mut(id).unwrap().definition_query = query.map(String::from);
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+        let row_two = layer_numbers(&s, id).iter().position(|n| *n == 2).unwrap();
+        s.map_mut().layer_mut(id).unwrap().selection = vec![row_two];
 
-    // Exporting all features still succeeds and exports [1, 2, 3].
-    let all_path = dir.path().join("all.geojson");
-    s.run("share.exportLayer", &json!({"layer": id, "path": all_path, "selectedOnly": false})).unwrap();
-    let mut got = numbers(&all_path);
-    got.sort_unstable();
-    assert_eq!(got, [1, 2, 3]);
+        let refused_path = dir.path().join(format!("refused-{tag}.geojson"));
+        let err = s.run("share.exportLayer", &json!({"layer": id, "path": refused_path, "selectedOnly": true})).unwrap_err();
+        assert!(err.contains("keyless source numbers rows per query"), "{tag}: {err}");
+        assert!(!refused_path.exists(), "{tag}");
 
-    // Clearing the definition query and refreshing restores stable row numbering, so selected-only
-    // export writes the exact selected feature identity (n=2).
-    s.map_mut().layer_mut(id).unwrap().definition_query = None;
-    crate::render::render_png(s.map_mut(), &v).unwrap();
-    let row_two = layer_numbers(&s, id).iter().position(|n| *n == 2).unwrap();
-    s.map_mut().layer_mut(id).unwrap().selection = vec![row_two];
-    let ok_path = dir.path().join("selected.geojson");
-    s.run("share.exportLayer", &json!({"layer": id, "path": ok_path, "selectedOnly": true})).unwrap();
-    assert_eq!(numbers(&ok_path), [2]);
+        let all_path = dir.path().join(format!("all-{tag}.geojson"));
+        s.run("share.exportLayer", &json!({"layer": id, "path": all_path, "selectedOnly": false})).unwrap();
+        let mut got = numbers(&all_path);
+        got.sort_unstable();
+        assert_eq!(got, expected_all, "{tag}");
+    }
 }

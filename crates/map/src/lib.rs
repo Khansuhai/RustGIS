@@ -1297,19 +1297,17 @@ impl Layer {
         }
     }
 
-    /// True when a streamed layer's source has no stable key (`numbers_rows`) and narrows its
-    /// definition query on the server, so view feature ids do not match an unnarrowed export
-    /// traversal.
-    pub fn narrowed_renumbers_ids(&self) -> Result<bool, String> {
+    /// True when a streamed layer's source has no stable key (`numbers_rows`), so view feature ids
+    /// (which depend on spatial or query filtering) do not match an unnarrowed export traversal.
+    pub fn unstable_selection_ids(&self) -> Result<bool, String> {
         let Some(src) = &self.source else { return Ok(false) };
-        if src.narrowed_renumbers_ids(self.definition_query.as_deref(), &self.dataset.fields) {
+        if src.has_unstable_row_ids() {
             return Ok(true);
         }
         if !src.is_open()
-            && self.definition_query.as_deref().is_some_and(|t| !t.trim().is_empty())
             && let Some(copy) = self.open_source()?
         {
-            return Ok(copy.narrowed_renumbers_ids(self.definition_query.as_deref(), &self.dataset.fields));
+            return Ok(copy.has_unstable_row_ids());
         }
         Ok(false)
     }

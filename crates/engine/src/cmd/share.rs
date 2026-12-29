@@ -124,13 +124,38 @@ fn nothing_selected(l: &rustgis_map::Layer) -> String {
 }
 
 /// The ids of the selected features of layer `l` (one read in place shares them with its source),
-/// gathered on the export's thread.
+/// gathered on the export's thread within the planned memory budget.
 fn ids_to_export(l: &rustgis_map::Layer) -> Result<std::collections::HashSet<u64>, String> {
+    // HashSet<u64> keeps one u64 plus control bytes and hash-table load slack (~24 bytes per entry
+    // at capacity). Charge against the planned memory budget before allocating so overcommitting
+    // systems refuse with a way out instead of exhausting memory.
+    const BYTES_PER_ID: usize = 24;
+    let way_out = format!(
+        "{}: the selection is too large to hold in memory for export; select fewer features or export all features instead",
+        l.name
+    );
+    let kept = rustgis_data::memory::Kept::new();
     let mut ids = std::collections::HashSet::new();
-    ids.try_reserve(l.selected_count()).map_err(|_| format!("{}: not enough memory to read the selection", l.name))?;
+    let count = l.selected_count();
+    let mut charged = count.saturating_mul(BYTES_PER_ID);
+    kept.charge(charged, &way_out)?;
+    ids.try_reserve(count).map_err(|_| way_out.clone())?;
+    let cap_bytes = ids.capacity().saturating_mul(BYTES_PER_ID);
+    if cap_bytes > charged {
+        kept.charge(cap_bytes - charged, &way_out)?;
+        charged = cap_bytes;
+    }
     for (n, id) in l.iter_selected_ids().enumerate() {
         if n.is_multiple_of(4096) {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
+        if ids.len() == ids.capacity() {
+            let next = ids.capacity().max(1).saturating_mul(2).saturating_mul(BYTES_PER_ID);
+            if next > charged {
+                kept.charge(next - charged, &way_out)?;
+                charged = next;
+            }
+            ids.try_reserve(1).map_err(|_| way_out.clone())?;
         }
         ids.insert(id);
     }
@@ -1201,9 +1226,9 @@ pub(crate) fn write_layer(
     (gpkg, layout, parquet_given): (GpkgTable, ParquetLayout, bool),
     download: Option<Room>,
 ) -> Result<Wrote, String> {
-    if ids.is_some() && l.narrowed_renumbers_ids()? {
+    if ids.is_some() && l.unstable_selection_ids()? {
         return Err(format!(
-            "{}: this keyless source numbers rows after its definition query, so selected features can't be matched against the full source; clear the definition query or export all features",
+            "{}: this keyless source numbers rows per query, so selected features can't be matched against the full source; export all features instead",
             l.name
         ));
     }
