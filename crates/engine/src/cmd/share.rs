@@ -106,22 +106,35 @@ pub fn parquet_layout(p: &Value, ext: &str) -> Result<ParquetLayout, String> {
     Ok(ParquetLayout { version, covering, spatial_order })
 }
 
-/// The ids of the only features `share.exportLayer` writes of layer `l`: with `selectedOnly`, the
-/// selected ones (a layer read in place shares ids with its source), refused when there are none.
-/// `None` for every feature.
-pub fn selected_only(p: &Value, l: &rustgis_map::Layer) -> Result<Option<std::collections::HashSet<u64>>, String> {
+/// Whether `share.exportLayer` writes the selected features of layer `l` alone (`selectedOnly`),
+/// refused when there are none; the front end checks a request with it before asking for a file.
+pub fn selected_only(p: &Value, l: &rustgis_map::Layer) -> Result<bool, String> {
     let only = match p.get("selectedOnly") {
         None | Some(Value::Null) => false,
         Some(v) => super::bool_value(v).ok_or("selectedOnly must be true or false")?,
     };
-    if !only {
-        return Ok(None);
+    if only && l.selected_count() == 0 {
+        return Err(nothing_selected(l));
     }
-    let ids = l.selected_ids();
-    if ids.is_empty() {
-        return Err(format!("{}: no features are selected, so there is nothing to export", l.name));
+    Ok(only)
+}
+
+fn nothing_selected(l: &rustgis_map::Layer) -> String {
+    format!("{}: no features are selected, so there is nothing to export", l.name)
+}
+
+/// The ids of the selected features of layer `l` (one read in place shares them with its source),
+/// gathered on the export's thread.
+fn ids_to_export(l: &rustgis_map::Layer) -> Result<std::collections::HashSet<u64>, String> {
+    let mut ids = std::collections::HashSet::new();
+    ids.try_reserve(l.selected_count()).map_err(|_| format!("{}: not enough memory to read the selection", l.name))?;
+    for (n, id) in l.iter_selected_ids().enumerate() {
+        if n.is_multiple_of(4096) {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
+        ids.insert(id);
     }
-    Ok(Some(ids))
+    if ids.is_empty() { Err(nothing_selected(l)) } else { Ok(ids) }
 }
 
 /// The GeoParquet options of a layer's export (`share.exportLayer`).
@@ -132,11 +145,14 @@ pub fn parquet_keys_given(p: &Value) -> bool {
     PARQUET_KEYS.iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
 }
 
-/// Refuses the GeoParquet options for a table's export, which writes plain Parquet, rather than
-/// dropping them without a word.
-pub fn refuse_parquet_keys_for_table(p: &Value) -> Result<(), String> {
+/// Refuses the options of a layer's export for a table's, which writes plain Parquet and has no
+/// `selectedOnly`, rather than dropping them without a word.
+pub fn refuse_layer_keys_for_table(p: &Value) -> Result<(), String> {
     if parquet_keys_given(p) {
         return Err("geoparquet, covering and spatialOrder are for a layer's GeoParquet export: a table is written as plain Parquet".into());
+    }
+    if p.get("selectedOnly").is_some_and(|v| !v.is_null()) {
+        return Err("selectedOnly is for a layer's export: a table's writes every row its definition query keeps".into());
     }
     Ok(())
 }
@@ -1083,7 +1099,7 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     let project = s.project.coordinate_system;
     let download = s.download_room()?;
     let only = selected_only(p, &l)?;
-    let unused = if only.is_none() { l.selected_ids().len() } else { 0 };
+    let unused = if only { 0 } else { l.selected_count() };
     // The browser downloads the file: nothing is written over a source.
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1096,6 +1112,7 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
         refuse_own_source(s, &path, &gpkg, download.is_some(), &own)?;
     }
     Ok(Box::new(move || {
+        let only = only.then(|| ids_to_export(&l)).transpose()?;
         let note = match &only {
             Some(ids) => boxes.export_notes_of(map, &l, ids)?,
             None => boxes.export_notes(map, &l)?,

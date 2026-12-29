@@ -1713,8 +1713,9 @@ fn numbered_labels<'a>(items: impl Iterator<Item = (u32, &'a str)> + Clone) -> V
 /// be ticked while there are some; ticked, it stays so when they are cleared, and the export says
 /// that nothing is selected rather than writing every feature.
 fn selected_only_choice(app: &mut RustGisApp, ui: &mut egui::Ui) {
-    let layer = app.dialogs.export_layer.and_then(|(id, _)| app.session.map().layer(id));
-    let selected = layer.map_or(0, |l| if l.selection.is_empty() { l.selected_ids().len() } else { l.selection.len() });
+    // The dialog's layer, not one with its id in another map.
+    let layer = app.dialogs.export_layer.and_then(|(id, instance)| app.session.map().layer(id).filter(|l| l.instance_id() == instance));
+    let selected = layer.map_or(0, |l| l.selected_count());
     ui.label("");
     ui.horizontal(|ui| {
         let enabled = selected > 0 || app.dialogs.selected_only;

@@ -9072,7 +9072,7 @@ impl RustGisApp {
                 rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
                 rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
                 if table {
-                    rustgis_engine::cmd::share::refuse_parquet_keys_for_table(p)?;
+                    rustgis_engine::cmd::share::refuse_layer_keys_for_table(p)?;
                 }
                 if !table && let Some(l) = self.session.map().layer(id) {
                     rustgis_engine::cmd::share::selected_only(p, l)?;
@@ -9215,7 +9215,7 @@ impl RustGisApp {
                 let gpkg = rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
                 rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
                 if table {
-                    rustgis_engine::cmd::share::refuse_parquet_keys_for_table(p)?;
+                    rustgis_engine::cmd::share::refuse_layer_keys_for_table(p)?;
                 }
                 let id = if table { self.export_table_target(p)? } else { self.export_target(p)? };
                 if !table && let Some(l) = self.session.map().layer(id) {
@@ -16486,6 +16486,12 @@ mod download_service_tests {
             h.state_mut().run("ui.dialog", json!({"name": "exportLayer"})).unwrap();
             h.run_steps(4);
         }
+        // The count is of the dialog's layer, never of one that has its id in another map.
+        h.get_by_label("2 selected");
+        h.state_mut().dialogs.export_layer.as_mut().unwrap().1 = 0;
+        h.run_steps(4);
+        h.get_by_label("0 selected");
+        assert!(h.get_by_label(CHOICE).accesskit_node().is_disabled());
         // The desktop asks for a file only when there is something to write.
         let mut app = RustGisApp::with_sample();
         let id = app.session.map().layer_by_name("Cities").unwrap().id;
@@ -16571,6 +16577,10 @@ mod download_service_tests {
         // A table is written as plain Parquet: the GeoParquet options are refused, not dropped.
         let e = app.run("ui.exportTable", json!({"table": "Totals", "format": "parquet", "geoparquet": "2.0"})).unwrap_err();
         assert!(e.contains("a table is written as plain Parquet"), "{e}");
+        assert!(taken.lock().unwrap().is_empty());
+        // Nor has it a selection to write alone.
+        let e = app.run("ui.exportTable", json!({"table": "Totals", "format": "csv", "selectedOnly": true})).unwrap_err();
+        assert!(e.contains("selectedOnly is for a layer's export"), "{e}");
         assert!(taken.lock().unwrap().is_empty());
         // Contents other than those the dialog was opened on, and no table at all.
         let e = app.run("ui.exportTable", json!({"table": "Totals", "format": "csv", "instance": 0})).unwrap_err();

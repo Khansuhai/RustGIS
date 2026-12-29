@@ -436,11 +436,25 @@ fn exports_of_chosen_ids_keep_to_them_and_the_query() {
     let hidden = Keep { query: Some("@row_number = 1"), ids: Some(&chosen) };
     for (keep, why) in [(Keep { query: None, ids: Some(&gone) }, "no longer in the source"), (hidden, "leaves out every selected feature")]
     {
-        let path = target("refused.geojson");
-        let (gpkg, layout) = (GpkgTable::default(), ParquetLayout::default());
-        let refused = write_source_filtered(&src, &layer, &path, Crs::LonLat, &gpkg, layout, keep).unwrap_err().to_string();
-        assert!(refused.contains(why), "{refused}");
-        assert!(!path.exists());
+        let write = |path: &Path, gpkg: &GpkgTable| {
+            let refused = write_source_filtered(&src, &layer, path, Crs::LonLat, gpkg, ParquetLayout::default(), keep);
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(why), "{}: {refused}", path.display());
+        };
+        let files = || std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+        let before = files();
+        for ext in ["geojson", "gpkg", "fgb", "parquet", "shp", "csv"] {
+            write(&target(&format!("refused.{ext}")), &GpkgTable::default());
+            assert_eq!(files(), before, "{ext}");
+        }
+        // Into a GeoPackage that exists: its tables stay as they were.
+        let county = target("0.gpkg");
+        let tables = crate::source::layers(&county).unwrap();
+        for (mode, name) in [(crate::io::GpkgMode::AddTable, "more"), (crate::io::GpkgMode::ReplaceTable, tables[0].as_str())] {
+            write(&county, &GpkgTable { mode, name: Some(name.into()) });
+            assert_eq!(crate::source::layers(&county).unwrap(), tables);
+            assert_eq!(read_back(&county).features.len(), 3);
+        }
         assert!(filter_dataset(&mut Cow::Borrowed(&ds), keep).unwrap_err().to_string().contains(why));
     }
     std::fs::remove_dir_all(d).unwrap();

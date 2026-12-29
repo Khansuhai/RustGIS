@@ -1273,10 +1273,19 @@ impl Layer {
     /// The ids of the selected features: those of the selected rows, and for a layer read in place
     /// those parked for its next read (a project just opened, its view not yet read).
     pub fn selected_ids(&self) -> std::collections::HashSet<u64> {
-        let mut ids: std::collections::HashSet<u64> =
-            self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect();
-        ids.extend(self.source.iter().flat_map(|src| src.saved_selection.iter().copied()));
-        ids
+        self.iter_selected_ids().collect()
+    }
+
+    /// [`Self::selected_ids`] one at a time, for a caller that checks Cancel as it gathers them.
+    pub fn iter_selected_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        let rows = self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id());
+        rows.chain(self.source.iter().flat_map(|src| src.saved_selection.iter().copied()))
+    }
+
+    /// How many features are selected, those parked for the next read included, without gathering
+    /// their ids: cheap enough for every frame.
+    pub fn selected_count(&self) -> usize {
+        self.selection.len() + self.source.as_ref().map_or(0, |src| src.saved_selection.len())
     }
 
     /// Replaces a streamed layer's features, keeping the selection by feature id, except that a
@@ -7663,6 +7672,7 @@ mod tests {
             assert!(layer.dataset.features.is_empty());
             assert!(layer.selection.is_empty());
             assert_eq!(layer.selected_ids(), selected, "a refused window must retain its selected ids");
+            assert_eq!(layer.selected_count(), 1, "the parked ids are counted");
         }
         layer.dataset.fields[0].name = "rank".into();
         layer.sync_source(&view, true);
