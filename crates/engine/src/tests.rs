@@ -22,6 +22,9 @@ mod layout_removed_layer;
 mod drop_shadow;
 #[path = "tests/empty_group_order.rs"]
 mod empty_group_order;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/export_selected.rs"]
+mod export_selected;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
 #[path = "tests/parquet_crs.rs"]

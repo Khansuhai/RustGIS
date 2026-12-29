@@ -396,14 +396,53 @@ fn streamed_export_counts_query_omissions_across_chunks() {
     let ds = squares();
     let src = Runs::new(&ds, 3);
     let layer = Dataset::new(ds.name.clone(), ds.geometry_type, ds.fields.clone());
-    let query = Query::compile(Some("@row_number BETWEEN 5 AND 7"), &layer).unwrap();
+    let (query, _) = Matcher::new(Some("@row_number BETWEEN 5 AND 7").into(), &layer);
     let path = d.join("export.geojson");
-    let (exported, _) = write_chunks_to(&src, &layer, &path, Crs::LonLat, &GpkgTable::default(), CHUNK_BYTES, Some(&query)).unwrap();
+    let (exported, _) = write_chunks_to(&src, &layer, &path, Crs::LonLat, &GpkgTable::default(), CHUNK_BYTES, query.as_ref()).unwrap();
     assert_eq!((exported.written, exported.query.filtered, exported.left_out), (3, ds.features.len() - 3, 0));
     let written = read_back(&path);
     let count_field = written.field_index("count").unwrap();
     let counts = (0..written.features.len()).map(|row| written.value(row, count_field).to_value()).collect::<Vec<_>>();
     assert_eq!(counts, [Value::Int(4), Value::Int(5), Value::Int(6)]);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// An export of a selection writes the features with its ids that the definition query keeps, a
+/// chunk at a time or whole, `@row_number` still the row's place in the layer. A selection gone
+/// from the source, or that the query leaves out whole, is refused and writes nothing.
+#[test]
+fn exports_of_chosen_ids_keep_to_them_and_the_query() {
+    let d = folder("ids");
+    let ds = squares();
+    let id = |row: usize| ds.features.row(row).unwrap().id();
+    let src = Runs::new(&ds, 3);
+    let layer = Dataset::new(ds.name.clone(), ds.geometry_type, ds.fields.clone());
+    let chosen = HashSet::from([id(1), id(4), id(6)]);
+    let all = |query| Keep { query, ids: Some(&chosen) };
+    let target = |name: &str| d.join(name);
+    for ext in ["geojson", "gpkg", "fgb", "parquet", "shp", "csv"] {
+        for (query, rows, filtered) in [(None, 3, 0), (Some("@row_number >= 5"), 2, 1)] {
+            let path = target(&format!("{filtered}.{ext}"));
+            let (gpkg, layout) = (GpkgTable::default(), ParquetLayout::default());
+            let (exported, _) = write_source_filtered(&src, &layer, &path, Crs::LonLat, &gpkg, layout, all(query)).unwrap();
+            assert_eq!((exported.written, exported.query.filtered), (rows, filtered), "{ext} {query:?}");
+            let mut whole = Cow::Borrowed(&ds);
+            assert_eq!(filter_dataset(&mut whole, all(query)).unwrap().filtered, filtered);
+            let kept: Vec<u64> = whole.features.rows().map(|f| f.id()).collect();
+            assert_eq!(kept, [id(1), id(4), id(6)][filtered..], "{query:?}");
+        }
+    }
+    let gone = HashSet::from([id(1), u64::MAX]);
+    let hidden = Keep { query: Some("@row_number = 1"), ids: Some(&chosen) };
+    for (keep, why) in [(Keep { query: None, ids: Some(&gone) }, "no longer in the source"), (hidden, "leaves out every selected feature")]
+    {
+        let path = target("refused.geojson");
+        let (gpkg, layout) = (GpkgTable::default(), ParquetLayout::default());
+        let refused = write_source_filtered(&src, &layer, &path, Crs::LonLat, &gpkg, layout, keep).unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+        assert!(!path.exists());
+        assert!(filter_dataset(&mut Cow::Borrowed(&ds), keep).unwrap_err().to_string().contains(why));
+    }
     std::fs::remove_dir_all(d).unwrap();
 }
 

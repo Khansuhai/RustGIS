@@ -208,6 +208,26 @@ impl Cache {
     pub(crate) fn export_notes(&self, map: u64, layer: &rustgis_map::Layer) -> Result<Vec<rustgis_data::loss::Note>, String> {
         self.output_notes(std::iter::once((map, layer)))
     }
+    /// [`Self::export_notes`] for an export of the features with these ids alone.
+    pub(crate) fn export_notes_of(
+        &self,
+        map: u64,
+        layer: &rustgis_map::Layer,
+        ids: &std::collections::HashSet<u64>,
+    ) -> Result<Vec<rustgis_data::loss::Note>, String> {
+        let mut counts = Counts::default();
+        if self.len > 0 {
+            for (row, feature) in layer.dataset.features.rows().enumerate() {
+                if row.is_multiple_of(256) {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                }
+                if ids.contains(&feature.id()) {
+                    self.count_feature(map, layer, feature, &mut counts);
+                }
+            }
+        }
+        Ok(counts.notes())
+    }
     /// Count only unchanged, live constructions from the output's source layers. Exports call
     /// this on their worker. Document writers call it in their existing synchronous durable
     /// transaction, before output, with the same cancellation context as serialization.

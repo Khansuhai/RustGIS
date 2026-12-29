@@ -72,7 +72,7 @@ pub fn commands() -> Vec<C> {
             .export("Export Features", layer_work)
             .view()
             .when(need_layer)
-            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the layer's system; only for a layer without one, the project's, omitting its vertical part if the layer's heights aren't known to match; EPSG:4326 if no usable system), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326)", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; kept, with a notice, for a layer written from its source a chunk at a time or a definition query that reads @row_number)"} Applies the layer's definition query and reports how many features it leaves out."#),
+            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "selectedOnly"?: "true to write only the selected features the definition query keeps, refused when there are none (default: false, every feature it keeps)", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the layer's system; only for a layer without one, the project's, omitting its vertical part if the layer's heights aren't known to match; EPSG:4326 if no usable system), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326)", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; kept, with a notice, for a layer written from its source a chunk at a time or a definition query that reads @row_number)"} Applies the layer's definition query and reports how many features it leaves out."#),
         C::new("share.exportTable", "Export Table", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.exportTable")).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Table", table_work)
         .params(
@@ -104,6 +104,24 @@ pub fn parquet_layout(p: &Value, ext: &str) -> Result<ParquetLayout, String> {
         return Err("geoparquet, covering and spatialOrder are for a GeoParquet (.parquet) export".into());
     }
     Ok(ParquetLayout { version, covering, spatial_order })
+}
+
+/// The ids of the only features `share.exportLayer` writes of layer `l`: with `selectedOnly`, the
+/// selected ones (a layer read in place shares ids with its source), refused when there are none.
+/// `None` for every feature.
+pub fn selected_only(p: &Value, l: &rustgis_map::Layer) -> Result<Option<std::collections::HashSet<u64>>, String> {
+    let only = match p.get("selectedOnly") {
+        None | Some(Value::Null) => false,
+        Some(v) => super::bool_value(v).ok_or("selectedOnly must be true or false")?,
+    };
+    if !only {
+        return Ok(None);
+    }
+    let ids = l.selected_ids();
+    if ids.is_empty() {
+        return Err(format!("{}: no features are selected, so there is nothing to export", l.name));
+    }
+    Ok(Some(ids))
 }
 
 /// The GeoParquet options of a layer's export (`share.exportLayer`).
@@ -1042,7 +1060,8 @@ fn placed_raster(name: &str, pm: tiny_skia::Pixmap, view: &View, crs: Crs) -> Re
     rustgis_data::raster::Raster::new(name, w, h, bands, transform, crs, None, color, "UInt8").map_err(|e| e.to_string())
 }
 
-/// `share.exportLayer`: writes the features the definition query keeps to a file by its extension.
+/// `share.exportLayer`: writes the features the definition query keeps (with `selectedOnly`, those
+/// of them that are selected) to a file by its extension.
 /// A streamed export reads the whole source, a chunk at a time where the source and format allow. Says
 /// what the file couldn't hold: features without drawable geometry, a missing `.prj`, Z or M
 /// values dropped on import, positions that are approximate or aren't longitude/latitude, field
@@ -1063,6 +1082,8 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     let (boxes, map) = (s.constructions.clone(), s.map().instance_id());
     let project = s.project.coordinate_system;
     let download = s.download_room()?;
+    let only = selected_only(p, &l)?;
+    let unused = if only.is_none() { l.selected_ids().len() } else { 0 };
     // The browser downloads the file: nothing is written over a source.
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1075,8 +1096,17 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
         refuse_own_source(s, &path, &gpkg, download.is_some(), &own)?;
     }
     Ok(Box::new(move || {
-        let note = boxes.export_notes(map, &l)?;
-        let mut wrote = write_layer(&l, &path, &path, asked, project, (gpkg, layout, parquet_given), download)?;
+        let note = match &only {
+            Some(ids) => boxes.export_notes_of(map, &l, ids)?,
+            None => boxes.export_notes(map, &l)?,
+        };
+        let mut wrote = write_layer((&l, only.as_ref()), &path, &path, asked, project, (gpkg, layout, parquet_given), download)?;
+        if unused > 0 {
+            wrote.notes.push(Note::plain(format!(
+                "{path}: the selection on {} ({unused} selected) was not used: selectedOnly exports the selected features alone",
+                l.name
+            )));
+        }
         wrote.notes.extend(note);
         if let Some(note) = compatibility {
             wrote.notes.insert(0, note.prefixed("crs"));
@@ -1139,13 +1169,13 @@ pub fn gpkg_dates_note(ds: &rustgis_data::Dataset, ext: &str, path: &str) -> Vec
         .collect()
 }
 
-/// Writes layer `l` to `path`, in `asked` or the system the format defaults to (the project's,
+/// Writes layer `l` (with ids, only its features with these) to `path`, in `asked` or the system the format defaults to (the project's,
 /// `project`, for a layer with none of its own); a GeoPackage's table goes where `gpkg` says.
 /// With `download`, the file is made in memory, within that room, and given back instead
 /// ([`Wrote::download`]). What it says once it lands calls the file `shown`: `path`, or the name
 /// of a temporary file's upload.
 pub(crate) fn write_layer(
-    l: &rustgis_map::Layer,
+    (l, ids): (&rustgis_map::Layer, Option<&std::collections::HashSet<u64>>),
     path: &str,
     shown: &str,
     asked: Option<Crs>,
@@ -1175,7 +1205,8 @@ pub(crate) fn write_layer(
         (Cow::Borrowed(&l.dataset), rustgis_map::Unreadable::default())
     };
     let query = l.definition_query.as_deref();
-    // An in-memory layer with a definition query streams through a bounded chunk adapter on
+    let keep = rustgis_data::export::Keep { query, ids };
+    // An in-memory layer with a definition query or only some features to write streams through a bounded chunk adapter on
     // desktop formats that support chunked writing, avoiding a ~1x dataset clone in `filter_dataset`.
     // Keep `.shp` on the whole-layer path so `shapefile_geometry_notes` still inspects kept rows,
     // and keep untyped layers on the whole-layer path so `first_kind` never infers a geometry type
@@ -1186,9 +1217,9 @@ pub(crate) fn write_layer(
         && rustgis_data::export::streams(&ext)
         && ext != "shp"
         && l.dataset.geometry_type != rustgis_data::GeometryType::None
-        && query.is_some_and(|q| !q.trim().is_empty());
+        && (ids.is_some() || query.is_some_and(|q| !q.trim().is_empty()));
     let mut query_report = if chunks.is_none() && !stream_in_memory {
-        rustgis_data::export::filter_dataset(&mut whole, query).map_err(|e| e.to_string())?
+        rustgis_data::export::filter_dataset(&mut whole, keep).map_err(|e| e.to_string())?
     } else {
         Default::default()
     };
@@ -1225,12 +1256,12 @@ pub(crate) fn write_layer(
     let (written, left_out, skipped, table, unfit, null_numbers, moved, format_notes, dates) = if streamed_export {
         let ((e, table), layer) = match &chunks {
             Some((src, layer)) => (
-                rustgis_data::export::write_source_filtered(src.as_ref(), layer, Path::new(&path), crs, &gpkg, layout, query)
+                rustgis_data::export::write_source_filtered(src.as_ref(), layer, Path::new(&path), crs, &gpkg, layout, keep)
                     .map_err(|e| super::exports::data_error(&e, path))?,
                 layer,
             ),
             None => (
-                rustgis_data::export::write_dataset_filtered(&l.dataset, Path::new(&path), crs, &gpkg, layout, query)
+                rustgis_data::export::write_dataset_filtered(&l.dataset, Path::new(&path), crs, &gpkg, layout, keep)
                     .map_err(|e| super::exports::data_error(&e, path))?,
                 &l.dataset,
             ),
@@ -1398,7 +1429,16 @@ pub(crate) fn write_layer(
     if let Some(note) = null_numbers_note(&path, null_numbers) {
         refused_notes.push(Note::loss(LossCode::DroppedValue, note.english()));
     }
-    let query_note = query_export_note(&path, &l.name, &query_report);
+    let query_note = match ids {
+        Some(_) if query_report.filtered > 0 => Some(QueryExportNote {
+            text: NoticeText::format(
+                "{path}: the definition query on {layer} left out {count} of the selected features",
+                [("path", path.clone().into()), ("layer", l.name.clone().into()), ("count", query_report.filtered.to_string().into())],
+            ),
+            loss: None,
+        }),
+        _ => query_export_note(&path, &l.name, &query_report),
+    };
     if let Some(note) = &query_note {
         refused_notes.push(note.note());
     }
