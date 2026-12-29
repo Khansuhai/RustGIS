@@ -54,6 +54,7 @@ mod embeddingsui;
 mod exportjob;
 mod exprcomplete;
 mod extensionsui;
+mod extracttiles;
 mod failureui;
 mod fieldlists;
 mod fieldmenu;
@@ -114,6 +115,7 @@ mod pointscaleui;
 mod popupmedia;
 mod portalsui;
 mod problemreport;
+mod profilelayout;
 mod publicationwizard;
 mod readbudgetui;
 mod scalelistui;
@@ -1790,6 +1792,8 @@ pub struct UiState {
     /// The recording the read (`readjob`) or background tool now landing was asked in: its step goes
     /// to no other.
     pub(crate) landing_read_recording: Option<Option<u64>>,
+    /// A command the Georeference pane asks again at every pause in its points is running: its refusal is said in the pane, not as a toast.
+    pub(crate) quiet_failure: bool,
     /// Recording owner (`Option<u64>`) of the tracked `window_reads`/`table_reads` entry currently
     /// landing via `add_download`, checked by `record_step` (#5114).
     pub(crate) landing_download_recording: Option<Option<u64>>,
@@ -1835,6 +1839,9 @@ pub struct UiState {
     /// Add From Service's list: its filter, a time-enabled layer's date, and the directories
     /// opened on the way to the service shown (Back returns to them).
     pub service_browse: ServiceBrowse,
+    /// The form with an Address box shown last, and which opening of a dialog that was. Kept
+    /// here as a dialog replaced starts afresh ([`move_token::forget_closed`]).
+    pub(crate) address_form: Option<(&'static str, u64)>,
     /// Service layers added from the dialog or the Connections tree that wait on a document
     /// (a tileset list, a coverage's description) before they are added.
     pub service_steps: Vec<ServiceStep>,
@@ -2109,6 +2116,7 @@ impl Default for UiState {
             recorded_url_requests: std::collections::HashMap::new(),
             starting_recording_gen: None,
             landing_read_recording: None,
+            quiet_failure: false,
             landing_download_recording: None,
             reads_opened: 0,
             window_reads: Vec::new(),
@@ -2124,6 +2132,7 @@ impl Default for UiState {
             starting_link: None,
             service: None,
             service_browse: ServiceBrowse::default(),
+            address_form: None,
             service_steps: Vec::new(),
             web_services: Default::default(),
             service_import: None,
@@ -5469,6 +5478,12 @@ impl RustGisApp {
     /// Retires the off-frame reads of the project just replaced, noting the one now open.
     fn retire_reads_of_replaced_project(&mut self) {
         self.ui.reads_opened = self.session.opened;
+        // The Profile pane's chart, and a read of one under way, are of the old project's layers
+        // (#5194). One asked of the new project is kept.
+        if self.ws.profile_source.as_ref().is_some_and(|s| !s.of_project(self.session.opened)) {
+            (self.ws.profile, self.ws.profile_source) = (None, None);
+            self.ws.profile_request = self.ws.profile_request.wrapping_add(1);
+        }
         self.ui.data_links.clear();
         self.ui.starting_link = None;
         if self.dialogs.open.is_none() {
@@ -5837,6 +5852,14 @@ impl RustGisApp {
             {
                 return readjob::run(self, command, params);
             }
+            // A Zarr variable is read from its store, unless the dialog fetched the slice itself.
+            if id == "layer.addZarr" && params.get("ran").is_none_or(Value::is_null) {
+                return readjob::run(self, "layer.addZarr", params);
+            }
+            // A STAC cube's search, sample and first headers, and a catalogue entry's.
+            if let Some(command) = ["stac.addCube", "cube.open"].into_iter().find(|command| *command == id) {
+                return readjob::run(self, command, params);
+            }
             // The ribbon's Cancel stops the fill it was pressed for as well as the automatic ones.
             if id == "cache.cancel" {
                 self.reads.cancel_fill();
@@ -5898,15 +5921,6 @@ impl RustGisApp {
             // with progress and Cancel; the project is put in place as it lands.
             if id == "project.open" {
                 return readjob::run(self, "project.open", params);
-            }
-            // Publishing to GeoLens exports the layer and talks to the server: on a thread of its
-            // own, with progress and Cancel, the connection's login opened first as the command
-            // opens it when it runs here.
-            if let Some(command) = ["share.analyzeGeoLens", "share.publishGeoLens"].into_iter().find(|c| *c == id) {
-                return self.dispatch_background_start(command, params, |app, command, params| {
-                    rustgis_engine::cmd::geolens::open_login(&mut app.session, &params)?;
-                    exportjob::start(app, command, params)
-                });
             }
             // The same writer the export dialogs use. Save offered to a download service and
             // conversion returning text need their inline answers. A map export waits inline
@@ -6009,7 +6023,7 @@ impl RustGisApp {
 
     /// `id` refused as it would change the project another replaces as it opens: said, as the
     /// controls that ask for it (the Format pane's) don't say what they're answered.
-    fn refused_while_opening(&mut self, id: &str) -> String {
+    pub(crate) fn refused_while_opening(&mut self, id: &str) -> String {
         let error = tl!("A project is opening: wait for it, or cancel it, then try again.").to_string();
         let mark = self.session.notice_mark();
         self.command_failed(id, &error, mark);
@@ -6242,7 +6256,11 @@ impl RustGisApp {
             analysispane::georef_end_edit_and_selection(&mut self.workflow);
         }
         if let Err(e) = &r {
-            self.command_failed(id, e, notice_mark);
+            if self.ui.quiet_failure {
+                self.session.withdraw_error_notices_since(notice_mark, e);
+            } else {
+                self.command_failed(id, e, notice_mark);
+            }
         }
         // A field package from home opened: the rows it gave are kept on a thread of their own,
         // with progress and Cancel, rather than as it opens.
@@ -9375,6 +9393,17 @@ impl RustGisApp {
                     });
                     return Ok(Value::Null);
                 }
+                if which == "extractTiles" {
+                    let form = extracttiles::Form::new(&self.session, p)?;
+                    self.dialogs.replace_with(dialogs::Dialogs {
+                        open: Some("extractTiles"),
+                        extract: Some(form),
+                        ask_focus: true,
+                        reset_collapse: true,
+                        ..Default::default()
+                    });
+                    return Ok(Value::Null);
+                }
                 if matches!(which, "repairSource" | "repairTiles") {
                     let form = (|| {
                         let target = if which == "repairSource" {
@@ -11313,6 +11342,7 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         panes::poll_tool_run(self, ctx);
         self.poll_downloads();
+        extracttiles::poll(self, ctx);
         let _ = self.deliver_gp_files(Ok(Value::Null));
         // A value picked under Dynamic Text lasts while the text tool does, however the tool
         // changes (Esc, another tool, a text placed without Keep Tool, a command).
@@ -11773,6 +11803,7 @@ impl RustGisApp {
             return;
         }
         i18n::set_current(self.lang());
+        extracttiles::progress(self, &ctx);
         let t = theme::Tokens::get(&ctx);
         // Before the shortcuts and the panes: the text being typed in the Format pane is saved
         // while the window is behind another.
