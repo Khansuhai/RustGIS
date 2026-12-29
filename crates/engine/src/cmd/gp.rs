@@ -2465,9 +2465,9 @@ fn without_selection<'a>(mut snap: Snapshot<'a>, spec: Option<&rustgis_analysis:
     let Some(input) = params.get("input").filter(|_| whole && declares_layer(spec, "input")) else { return snap };
     // A name is a layer's, else a standalone table's; a number is a table's id.
     let layer = input.as_str().and_then(|name| snap.map.layer_by_name(name));
-    if let Some((id, selected)) = layer.map(|l| (l.id, !l.selection.is_empty())) {
+    if let Some((id, selected)) = layer.map(|l| (l.id, l.selected_count() > 0)) {
         if selected && let Some(layer) = snap.map.to_mut().layer_mut(id) {
-            layer.selection.clear();
+            layer.clear_selection();
         }
         return snap;
     }
@@ -13075,7 +13075,7 @@ mod env_extent_tests {
         for (declared, left) in [(&TEXT, 1), (&LAYER, 0)] {
             let spec = ToolSpec { id: "plugin.demo", name: "Demo", toolbox: "Plugins", summary: "", params: declared, run: dummy };
             let snap = without_selection(Snapshot::of(&s), Some(&spec), &params);
-            assert_eq!(snap.map.layer_by_name("A").unwrap().selection.len(), left);
+            assert_eq!(snap.map.layer_by_name("A").unwrap().selected_count(), left);
         }
     }
 

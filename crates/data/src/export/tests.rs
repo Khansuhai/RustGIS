@@ -418,7 +418,7 @@ fn exports_of_chosen_ids_keep_to_them_and_the_query() {
     let src = Runs::new(&ds, 3);
     let layer = Dataset::new(ds.name.clone(), ds.geometry_type, ds.fields.clone());
     let chosen = HashSet::from([id(1), id(4), id(6)]);
-    let all = |query| Keep { query, ids: Some(&chosen) };
+    let all = |query| Keep { query, ids: Some(&chosen), unread: 0 };
     let target = |name: &str| d.join(name);
     for ext in ["geojson", "gpkg", "fgb", "parquet", "shp", "csv"] {
         for (query, rows, filtered) in [(None, 3, 0), (Some("@row_number >= 5"), 2, 1)] {
@@ -433,8 +433,9 @@ fn exports_of_chosen_ids_keep_to_them_and_the_query() {
         }
     }
     let gone = HashSet::from([id(1), u64::MAX]);
-    let hidden = Keep { query: Some("@row_number = 1"), ids: Some(&chosen) };
-    for (keep, why) in [(Keep { query: None, ids: Some(&gone) }, "no longer in the source"), (hidden, "leaves out every selected feature")]
+    let hidden = Keep { query: Some("@row_number = 1"), ids: Some(&chosen), unread: 0 };
+    for (keep, why) in
+        [(Keep { query: None, ids: Some(&gone), unread: 0 }, "no longer in the source"), (hidden, "leaves out every selected feature")]
     {
         let write = |path: &Path, gpkg: &GpkgTable| {
             let refused = write_source_filtered(&src, &layer, path, Crs::LonLat, gpkg, ParquetLayout::default(), keep);
@@ -457,6 +458,12 @@ fn exports_of_chosen_ids_keep_to_them_and_the_query() {
         }
         assert!(filter_dataset(&mut Cow::Borrowed(&ds), keep).unwrap_err().to_string().contains(why));
     }
+    // When a whole read skipped unreadable rows, a missing selected id reports unreadable rows
+    // rather than falsely claiming the feature is no longer in the source.
+    let unread_keep = Keep { query: None, ids: Some(&gone), unread: 2 };
+    let unread_err = filter_dataset(&mut Cow::Borrowed(&ds), unread_keep).unwrap_err().to_string();
+    assert!(unread_err.contains("2 feature(s) in the source could not be read"), "{unread_err}");
+    assert!(!unread_err.contains("no longer in the source"), "{unread_err}");
     std::fs::remove_dir_all(d).unwrap();
 }
 

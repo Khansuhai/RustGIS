@@ -1283,9 +1283,35 @@ impl Layer {
     }
 
     /// How many features are selected, those parked for the next read included, without gathering
-    /// their ids: cheap enough for every frame.
+    /// their ids: cheap enough for every frame. Counts stored selection entries as they are without
+    /// resolving stale rows, which [`Self::iter_selected_ids`] filters out during export.
     pub fn selected_count(&self) -> usize {
         self.selection.len() + self.source.as_ref().map_or(0, |src| src.saved_selection.len())
+    }
+
+    /// Clears visible row selections and any parked streamed-layer feature ids.
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+        if let Some(source) = &mut self.source {
+            source.saved_selection.clear();
+        }
+    }
+
+    /// True when a streamed layer's source has no stable key (`numbers_rows`) and narrows its
+    /// definition query on the server, so view feature ids do not match an unnarrowed export
+    /// traversal.
+    pub fn narrowed_renumbers_ids(&self) -> Result<bool, String> {
+        let Some(src) = &self.source else { return Ok(false) };
+        if src.narrowed_renumbers_ids(self.definition_query.as_deref(), &self.dataset.fields) {
+            return Ok(true);
+        }
+        if !src.is_open()
+            && self.definition_query.as_deref().is_some_and(|t| !t.trim().is_empty())
+            && let Some(copy) = self.open_source()?
+        {
+            return Ok(copy.narrowed_renumbers_ids(self.definition_query.as_deref(), &self.dataset.fields));
+        }
+        Ok(false)
     }
 
     /// Replaces a streamed layer's features, keeping the selection by feature id, except that a
@@ -6246,10 +6272,7 @@ impl Map {
     /// Clears visible row selections and ids parked for a streamed layer's next compatible read.
     pub fn clear_selection(&mut self) {
         for l in &mut self.layers {
-            l.selection.clear();
-            if let Some(source) = &mut l.source {
-                source.saved_selection.clear();
-            }
+            l.clear_selection();
         }
     }
 

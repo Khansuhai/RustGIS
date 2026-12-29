@@ -3993,6 +3993,27 @@ impl SourceLayer {
         false
     }
 
+    /// True when the opened source has no stable key ([`FeatureSource::numbers_rows`]) and narrows
+    /// the layer's definition query on the server, so view feature ids do not match an unnarrowed
+    /// whole-source traversal.
+    pub(crate) fn narrowed_renumbers_ids(&self, text: Option<&str>, fields: &[rustgis_data::Field]) -> bool {
+        if self.renumber_pending {
+            return true;
+        }
+        let Some(h) = self.handle.as_ref() else { return false };
+        if !h.numbers_rows() {
+            return false;
+        }
+        if let Some(q) = self.query.as_ref()
+            && window::narrows(h.as_ref(), q).is_some()
+        {
+            return true;
+        }
+        let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else { return false };
+        let q = Query { text: text.to_string(), fields: fields.to_vec(), env: Default::default() };
+        window::narrows(h.as_ref(), &q).is_some()
+    }
+
     /// Drops disposable view rows while retaining decisions about the unchanged full source.
     pub(crate) fn reset_window(&mut self) {
         self.row_order = None;

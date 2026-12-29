@@ -145,3 +145,83 @@ fn the_export_features_tool_can_set_the_selection_aside() {
         }
     }
 }
+
+/// A keyless in-place source (`numbers_rows() == true`) numbers rows after applying its definition
+/// query, so view feature ids do not match the unnarrowed full-source traversal. Selected-only
+/// export refuses instead of writing the wrong feature, while unnarrowed or all-features exports
+/// keep working with the expected feature identities.
+#[test]
+fn keyless_narrowed_in_place_selected_export_is_refused() {
+    use rustgis_data::source::{Applied, Batch, FeatureSource, Narrowed, Request, SourceInfo};
+
+    let dir = Files::new();
+    let make_ds = |keep: &dyn Fn(i64) -> bool| {
+        let mut ds = Dataset::new("Numbered", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for n in (0..4).filter(|n| keep(*n)) {
+            ds.push(Some(Geometry::Point(rustgis_data::Coord::new(n as f64, 1.0))), vec![Cell::Int(n)]);
+        }
+        ds
+    };
+    let rows_matching = |keep: &dyn Fn(i64) -> bool| -> Box<dyn FeatureSource> {
+        let ds = make_ds(keep);
+        rustgis_data::source::open_bytes("numbered.fgb", rustgis_data::io::write_bytes(&ds, "fgb").unwrap().0, None).unwrap()
+    };
+    let seed = dir.path().join("numbered.fgb");
+    rustgis_data::io::write_path(&make_ds(&|_| true), &seed).unwrap();
+
+    struct Numbered(Box<dyn FeatureSource>);
+    impl FeatureSource for Numbered {
+        fn info(&self) -> &SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &Request) -> rustgis_data::Result<Batch> {
+            self.0.read(req)
+        }
+        fn narrowed(&self, query: &rustgis_data::query::Expr, _: &[Field]) -> Option<Narrowed> {
+            let rustgis_data::query::Expr::Cmp { lit: Cell::Int(min), .. } = *query else { return None };
+            let mut sub = Dataset::new("Numbered", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+            for n in (0..4).filter(|n| *n >= min) {
+                sub.push(Some(Geometry::Point(rustgis_data::Coord::new(n as f64, 1.0))), vec![Cell::Int(n)]);
+            }
+            let src =
+                rustgis_data::source::open_bytes("numbered.fgb", rustgis_data::io::write_bytes(&sub, "fgb").unwrap().0, None).unwrap();
+            Some(Narrowed { source: src, applied: Applied::Exactly })
+        }
+        fn numbers_rows(&self) -> bool {
+            true
+        }
+    }
+
+    let mut s = Session::new(Project::default());
+    let src = rustgis_map::source::SourceLayer::from_path(&seed.display().to_string(), None, Box::new(Numbered(rows_matching(&|_| true))));
+    let id = s.map_mut().add_streamed("Numbered", src);
+    // Query removes row n=0, so the narrowed view numbers n=1 as id 0 and n=2 as id 1.
+    s.map_mut().layer_mut(id).unwrap().definition_query = Some("n >= 1".into());
+    let v = super::view_of(&mut s, rustgis_geom::Extent::new(-1.0, -1.0, 5.0, 2.0));
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    // Select displayed row for n=2 (renumbered id 1, which is n=1 in the unnarrowed source).
+    let row_two = layer_numbers(&s, id).iter().position(|n| *n == 2).unwrap();
+    s.map_mut().layer_mut(id).unwrap().selection = vec![row_two];
+
+    let refused_path = dir.path().join("refused.geojson");
+    let err = s.run("share.exportLayer", &json!({"layer": id, "path": refused_path, "selectedOnly": true})).unwrap_err();
+    assert!(err.contains("keyless source numbers rows after its definition query"), "{err}");
+    assert!(!refused_path.exists());
+
+    // Exporting all features still succeeds and exports [1, 2, 3].
+    let all_path = dir.path().join("all.geojson");
+    s.run("share.exportLayer", &json!({"layer": id, "path": all_path, "selectedOnly": false})).unwrap();
+    let mut got = numbers(&all_path);
+    got.sort_unstable();
+    assert_eq!(got, [1, 2, 3]);
+
+    // Clearing the definition query and refreshing restores stable row numbering, so selected-only
+    // export writes the exact selected feature identity (n=2).
+    s.map_mut().layer_mut(id).unwrap().definition_query = None;
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    let row_two = layer_numbers(&s, id).iter().position(|n| *n == 2).unwrap();
+    s.map_mut().layer_mut(id).unwrap().selection = vec![row_two];
+    let ok_path = dir.path().join("selected.geojson");
+    s.run("share.exportLayer", &json!({"layer": id, "path": ok_path, "selectedOnly": true})).unwrap();
+    assert_eq!(numbers(&ok_path), [2]);
+}

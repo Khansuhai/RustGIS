@@ -1186,11 +1186,12 @@ pub fn gpkg_dates_note(ds: &rustgis_data::Dataset, ext: &str, path: &str) -> Vec
         .collect()
 }
 
-/// Writes layer `l` (with ids, only its features with these) to `path`, in `asked` or the system the format defaults to (the project's,
-/// `project`, for a layer with none of its own); a GeoPackage's table goes where `gpkg` says.
-/// With `download`, the file is made in memory, within that room, and given back instead
-/// ([`Wrote::download`]). What it says once it lands calls the file `shown`: `path`, or the name
-/// of a temporary file's upload.
+/// Writes layer `l` to `path` in `asked`, or in the format's default system (using `project` for a
+/// layer with no system of its own). When `ids` is `Some`, only features with those ids that pass
+/// the definition query are written (`None` writes every feature the query keeps; see
+/// [`rustgis_data::export::Keep`]). A GeoPackage table goes where `gpkg` says. With `download`,
+/// the file is built in memory within that room and returned instead ([`Wrote::download`]).
+/// Notices name the output `shown` (either `path`, or the temporary file's upload name).
 pub(crate) fn write_layer(
     (l, ids): (&rustgis_map::Layer, Option<&std::collections::HashSet<u64>>),
     path: &str,
@@ -1200,6 +1201,12 @@ pub(crate) fn write_layer(
     (gpkg, layout, parquet_given): (GpkgTable, ParquetLayout, bool),
     download: Option<Room>,
 ) -> Result<Wrote, String> {
+    if ids.is_some() && l.narrowed_renumbers_ids()? {
+        return Err(format!(
+            "{}: this keyless source numbers rows after its definition query, so selected features can't be matched against the full source; clear the definition query or export all features",
+            l.name
+        ));
+    }
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     // A layer read in place from the GeoPackage it goes into is read whole first: SQLite can't
     // write a file while the same export is reading it.
@@ -1222,12 +1229,12 @@ pub(crate) fn write_layer(
         (Cow::Borrowed(&l.dataset), rustgis_map::Unreadable::default())
     };
     let query = l.definition_query.as_deref();
-    let keep = rustgis_data::export::Keep { query, ids };
-    // An in-memory layer with a definition query or only some features to write streams through a bounded chunk adapter on
-    // desktop formats that support chunked writing, avoiding a ~1x dataset clone in `filter_dataset`.
-    // Keep `.shp` on the whole-layer path so `shapefile_geometry_notes` still inspects kept rows,
-    // and keep untyped layers on the whole-layer path so `first_kind` never infers a geometry type
-    // from an excluded row before the definition query runs.
+    let keep = rustgis_data::export::Keep { query, ids, unread: unreadable.rows };
+    // An in-memory layer with a definition query or selected-id filter streams through a bounded
+    // chunk adapter on desktop formats that support chunked writing, avoiding a ~1x dataset clone
+    // in `filter_dataset`. Keep `.shp` on the whole-layer path so `shapefile_geometry_notes` still
+    // inspects kept rows, and keep untyped layers on the whole-layer path so `first_kind` never
+    // infers a geometry type from an excluded row before the definition query runs.
     let stream_in_memory = download.is_none()
         && !l.is_streamed()
         && chunks.is_none()

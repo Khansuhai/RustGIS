@@ -122,16 +122,19 @@ pub(crate) fn export_query(text: Option<&str>, ds: &Dataset) -> (Option<Query>, 
 }
 
 /// Which features of a layer an export writes: those its definition query keeps, and of these,
-/// when given, only the ones with these ids (a selection's).
+/// when given, only the ones with these ids (a selection's). `unread` counts source features that
+/// a whole read skipped before filtering, so a missing selected id reports unreadable rows rather
+/// than claiming the feature is gone from the source.
 #[derive(Clone, Copy, Default)]
 pub struct Keep<'a> {
     pub query: Option<&'a str>,
     pub ids: Option<&'a HashSet<u64>>,
+    pub unread: usize,
 }
 
 impl<'a> From<Option<&'a str>> for Keep<'a> {
     fn from(query: Option<&'a str>) -> Self {
-        Self { query, ids: None }
+        Self { query, ids: None, unread: 0 }
     }
 }
 
@@ -139,20 +142,29 @@ impl<'a> From<Option<&'a str>> for Keep<'a> {
 struct Matcher<'a> {
     query: Option<Query>,
     ids: Option<&'a HashSet<u64>>,
+    unread: usize,
 }
 
 impl<'a> Matcher<'a> {
     /// `None` when every row is kept.
     fn new(keep: Keep<'a>, ds: &Dataset) -> (Option<Self>, QueryReport) {
         let (query, report) = export_query(keep.query, ds);
-        ((query.is_some() || keep.ids.is_some()).then_some(Self { query, ids: keep.ids }), report)
+        ((query.is_some() || keep.ids.is_some()).then_some(Self { query, ids: keep.ids, unread: keep.unread }), report)
     }
 
-    /// Refuses an export of a selection that found some of it gone from the source (`found` rows
-    /// have its ids), or the query leaving out (`filtered`) all of it.
-    fn check_selection(&self, found: usize, filtered: usize) -> Result<()> {
+    /// Refuses an export of a selection that missed some selected ids (`found` rows had them, with
+    /// `skipped` unreadable rows during chunked traversal), or whose query left out (`filtered`)
+    /// every selected feature.
+    fn check_selection(&self, found: usize, filtered: usize, skipped: usize) -> Result<()> {
         let Some(ids) = self.ids else { return Ok(()) };
-        if found < ids.len() {
+        let missing = ids.len().saturating_sub(found);
+        if missing > 0 {
+            let unread = self.unread.saturating_add(skipped);
+            if unread > 0 {
+                return Err(DataError::Format(format!(
+                    "{missing} selected feature(s) could not be exported ({unread} feature(s) in the source could not be read)"
+                )));
+            }
             return Err(DataError::Format("a selected feature is no longer in the source".into()));
         }
         if found == filtered {
@@ -349,8 +361,8 @@ pub fn write_source_as_filtered(
 
 /// Filters export rows in source order, preserving their positions for `@row_number`. A whole
 /// read or an in-memory layer counts its own progress; a chunk's source already counts the read.
-/// Gives the rows the query left out, and those that are among the matcher's ids (every row,
-/// without any).
+/// Returns `(filtered, found)`: how many candidate rows the definition query excluded, and how
+/// many rows matched `matcher.ids` (every row when `ids` is `None`).
 fn retain_matches(
     ds: &mut Cow<'_, Dataset>,
     matcher: &Matcher,
@@ -399,7 +411,7 @@ pub fn filter_dataset<'a>(ds: &mut Cow<'_, Dataset>, keep: impl Into<Keep<'a>>) 
     let (matcher, mut report) = Matcher::new(keep.into(), ds);
     if let Some(matcher) = matcher {
         let (filtered, found) = retain_matches(ds, &matcher, 0, true, |_, _, _| {})?;
-        matcher.check_selection(found, filtered)?;
+        matcher.check_selection(found, filtered, 0)?;
         report.filtered = filtered;
     }
     Ok(report)
@@ -659,17 +671,19 @@ fn write_chunks_as(
             }
             crate::progress::without_counting(|| add(chunk))
         })?;
-        if let Some(matcher) = query {
-            matcher.check_selection(found, filtered)?;
-        }
         skipped = batch.skipped;
+        if shape_or_xml {
+            skipped = skipped.saturating_add(src.skipped_at_open());
+        }
+        if let Some(matcher) = query {
+            matcher.check_selection(found, filtered, skipped)?;
+        }
         unread_dates = batch.unread_dates;
         rounded_dates = batch.rounded_dates;
         null_text = batch.null_text;
         read_notes = batch.notes;
         not_utf8 = batch.not_utf8;
         if shape_or_xml {
-            skipped = skipped.saturating_add(src.skipped_at_open());
             let mut full_notes = src.info().notes.clone();
             full_notes.extend(std::mem::take(&mut read_notes));
             full_notes.extend(read_places.notes(held));
